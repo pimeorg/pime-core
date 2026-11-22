@@ -1,6 +1,7 @@
 #include "platform.hpp"
 
 #include <dlfcn.h>
+#include <poll.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -48,6 +49,14 @@ pime_status random_bytes(uint8_t* out, size_t len) {
     size_t n = std::fread(out, 1, len, f);
     std::fclose(f);
     return n == len ? PIME_OK : PIME_RESOURCE;
+}
+
+bool wait_socket(intptr_t fd, bool for_write, uint32_t timeout_ms) {
+    pollfd entry{};
+    entry.fd = static_cast<int>(fd);
+    entry.events = for_write ? POLLOUT : POLLIN;
+    const int result = ::poll(&entry, 1, static_cast<int>(timeout_ms));
+    return result > 0 && (entry.revents & (entry.events | POLLERR | POLLHUP)) != 0;
 }
 
 pime_status Library::open(const std::string& path, std::string* error) {

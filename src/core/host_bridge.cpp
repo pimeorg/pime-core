@@ -11,11 +11,71 @@
 #include "platform/platform.hpp"
 #include "util/result.hpp"
 
+#if defined(PIME_HAVE_ZLIB)
+#include <zlib.h>
+#endif
+
 namespace pime::core {
 
 namespace {
 
 using codec::Value;
+
+#if defined(PIME_HAVE_ZLIB)
+/* gzip wrapper (windowBits 15 + 16) so the bytes match what the cloud ASR
+ * protocols expect; decoding accepts gzip or zlib because the stream header
+ * says which one it is. */
+pime_status gzip_encode(const std::vector<uint8_t>& in,
+                        std::vector<uint8_t>* out) {
+    z_stream stream{};
+    if (deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8,
+                     Z_DEFAULT_STRATEGY) != Z_OK)
+        return PIME_RESOURCE;
+    out->resize(deflateBound(&stream, static_cast<uLong>(in.size())));
+    stream.next_in = const_cast<Bytef*>(in.data());
+    stream.avail_in = static_cast<uInt>(in.size());
+    stream.next_out = out->data();
+    stream.avail_out = static_cast<uInt>(out->size());
+    const int result = deflate(&stream, Z_FINISH);
+    const size_t written = static_cast<size_t>(stream.total_out);
+    deflateEnd(&stream);
+    if (result != Z_STREAM_END) return PIME_IO;
+    out->resize(written);
+    return PIME_OK;
+}
+
+pime_status gzip_decode(const std::vector<uint8_t>& in,
+                        std::vector<uint8_t>* out) {
+    z_stream stream{};
+    if (inflateInit2(&stream, 15 + 32) != Z_OK) return PIME_RESOURCE;
+    stream.next_in = const_cast<Bytef*>(in.data());
+    stream.avail_in = static_cast<uInt>(in.size());
+    out->clear();
+    std::vector<uint8_t> chunk(16384);
+    for (;;) {
+        stream.next_out = chunk.data();
+        stream.avail_out = static_cast<uInt>(chunk.size());
+        const int result = inflate(&stream, Z_NO_FLUSH);
+        const size_t produced = chunk.size() - stream.avail_out;
+        out->insert(out->end(), chunk.data(), chunk.data() + produced);
+        if (result == Z_STREAM_END) break;
+        if (result != Z_OK) {
+            inflateEnd(&stream);
+            return PIME_CORRUPT;
+        }
+        if (stream.avail_in == 0 && produced == 0) {
+            inflateEnd(&stream);
+            return PIME_CORRUPT;
+        }
+        if (out->size() > 16u * 1024u * 1024u) {
+            inflateEnd(&stream);
+            return PIME_RESOURCE;
+        }
+    }
+    inflateEnd(&stream);
+    return PIME_OK;
+}
+#endif
 
 Value make_map() { return Value::map_v(); }
 Value make_array() { return Value::array_v(); }
@@ -689,9 +749,11 @@ pime_status Core::invoke(const host::HostCallContext& context,
             }
             if (net_op == host::NetOp::Send) {
                 std::vector<uint8_t> data = bytes_field(request, "data");
-                return reply(net_->send(uint_field(request, "id"), data.data(),
-                                        static_cast<uint32_t>(data.size())),
-                             Value::map_v());
+                return reply(
+                    net_->send(uint_field(request, "id"), data.data(),
+                               static_cast<uint32_t>(data.size()),
+                               bool_field(request, "binary")),
+                    Value::map_v());
             }
             if (net_op == host::NetOp::Close) {
                 return reply(net_->close(uint_field(request, "id")),
@@ -1083,8 +1145,8 @@ pime_status Core::invoke(const host::HostCallContext& context,
                 desc.generation = context.generation;
                 auto thread = std::make_shared<phl::PluginThread>(
                     std::move(desc), std::move(function));
-                pime_status status = thread->start();
-                if (status != PIME_OK) return reply(status, Value::null());
+                /* The id must exist before the entry runs: the entry receives
+                 * it so it can post/recv on its own queue. */
                 uint32_t id = 0;
                 {
                     std::lock_guard<std::mutex> lock(thread_mutex_);
@@ -1093,6 +1155,12 @@ pime_status Core::invoke(const host::HostCallContext& context,
                     id = next_thread_id_++;
                     thread->set_id(id);
                     threads_[id] = thread;
+                }
+                pime_status status = thread->start();
+                if (status != PIME_OK) {
+                    std::lock_guard<std::mutex> lock(thread_mutex_);
+                    threads_.erase(id);
+                    return reply(status, Value::null());
                 }
                 Value result = make_map();
                 result.set("tid", Value::uint_v(id));
@@ -1205,6 +1273,24 @@ pime_status Core::invoke(const host::HostCallContext& context,
                 platform::random_bytes(data.data(), data.size());
             if (status != PIME_OK) return reply(status, Value::null());
             return reply(PIME_OK, bytes_value(data));
+        }
+        case host::HostKind::Compress: {
+#if !defined(PIME_HAVE_ZLIB)
+            return reply(PIME_UNSUPPORTED, Value::null());
+#else
+            if (!allowed("compress.gzip")) return deny();
+            const auto compress_op = static_cast<host::CompressOp>(op);
+            std::vector<uint8_t> data = bytes_field(request, "data");
+            std::vector<uint8_t> result_data;
+            const pime_status status =
+                compress_op == host::CompressOp::Gzip
+                    ? gzip_encode(data, &result_data)
+                    : compress_op == host::CompressOp::Gunzip
+                          ? gzip_decode(data, &result_data)
+                          : PIME_UNSUPPORTED;
+            if (status != PIME_OK) return reply(status, Value::null());
+            return reply(PIME_OK, bytes_value(result_data));
+#endif
         }
         default:
             return reply(PIME_UNSUPPORTED, Value::null());

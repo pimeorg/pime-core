@@ -87,3 +87,27 @@ printf 'hello\n' | ./build/examples/hosts/minimal/pime_minimal_host.exe \
 - 上下文缓存按会话隔离，会话销毁即失效；句柄代际由 PHL 统一校验。
 - 包格式为目录（非压缩包），与签名负载的 `path\0size\0sha256` 列表一致。
 - `pimeabi` 以 `schema/abi.txt` 为基线，公共头或结构布局变化必须显式更新。
+
+## Lua 插件实机运行与云端 ASR 能力（2026-11-22）
+
+Android 宿主把 Lua 5.4.8、curl（含 `curl_ws`）、zlib、mbedTLS 静态链入后，
+Lua 适配层第一次在真实运行时上跑通，并按「ASR 官方插件」需要补齐了能力：
+
+- **宿主注入的依赖**：`PIME_LUA_TARGET`、`PIME_CURL_TARGET`（自动启用
+  `PIME_HAVE_CURL_WS`）、`PIME_ZLIB_TARGET`、`PIME_MBEDTLS_TARGET` 四个导入目标，
+  未提供时仍走原来的 `find_package` 路径；net/zlib/crypto 只有一份实现。
+- **JSON**：新增 `src/codec/json.cpp`，提供 `pime.json.encode/decode`；数字、
+  布尔、空值、数组、对象与 Lua table 一一对应，非法输入返回 `nil, 错误名`。
+- **WebSocket**：`NetService::open` 支持 `ws` / `wss` / `sse`，`send` 增加
+  `binary` 参数，Lua 侧暴露 `send_text` / `send_binary`；连接带心跳与自动重连，
+  服务端帧以 `net.data` 事件回到 owner 线程。明文 `ws://` 由
+  `PIME_FLAG_ALLOW_INSECURE` + `net.insecure` 双重放行。
+- **压缩**：`pime.compress.gzip/gunzip`（zlib，gzip 头 `windowBits 15+16`），
+  新能力名 `compress.gzip` 已加入清单白名单。
+- **Crypto**：OpenSSL 缺失时用 mbedTLS 提供 digest/mac，Tencent 的
+  HMAC-SHA1 签名在 Android 与桌面上行为一致。
+- **Lua 缺陷修复**：`pime.log` 是可调用表（`__call`），此前的实现把表本身当成
+  level，日志会记成 `tag="error"`、级别 INFO；现在按有无 level 参数分别取下标。
+- **运行时配置**：`ConfigSnapshot::for_plugin` 的 settings 是平铺的，只有 init 的
+  `pime_config` 才嵌套在 `settings` 下；`sdk/lua/pime.lua` 已写明这一点，并补齐
+  `net` 二进制帧、`audio.capture_*`、`compress`、`json`、线程与 emit 的语义。

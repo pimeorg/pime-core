@@ -142,7 +142,8 @@ bool is_known_capability(std::string_view cap) {
         "ctx", "ctx.share", "channel", "sync", "shm", "time", "timer",
         "caps.query", "log", "metric", "net.http", "net.sse", "net.ws",
         "net.wss", "net.insecure", "random", "audio.pcm", "audio.opus",
-        "audio.capture", "audio.playback", "ml.infer", "permission"};
+        "audio.capture", "audio.playback", "ml.infer", "permission",
+        "compress.gzip"};
     for (const char* c : kCaps)
         if (cap == c) return true;
     if (cap.rfind("crypto.", 0) == 0) return true;

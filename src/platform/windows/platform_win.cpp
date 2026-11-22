@@ -1,5 +1,7 @@
 #include "platform.hpp"
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <bcrypt.h>
 
@@ -28,6 +30,14 @@ pime_status random_bytes(uint8_t* out, size_t len) {
         len -= chunk;
     }
     return PIME_OK;
+}
+
+bool wait_socket(intptr_t fd, bool for_write, uint32_t timeout_ms) {
+    WSAPOLLFD entry{};
+    entry.fd = static_cast<SOCKET>(fd);
+    entry.events = for_write ? POLLOUT : POLLIN;
+    const int result = WSAPoll(&entry, 1, static_cast<INT>(timeout_ms));
+    return result > 0 && (entry.revents & (entry.events | POLLERR | POLLHUP)) != 0;
 }
 
 pime_status Library::open(const std::string& path, std::string* error) {

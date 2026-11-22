@@ -1,5 +1,7 @@
 #include "net.hpp"
 
+#include <pime/hal.h>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -37,7 +39,9 @@ pime_status NetService::open(const PluginCapContext&, const std::string&,
                              const std::string&, const codec::Value&, uint64_t*) {
     return PIME_UNSUPPORTED;
 }
-pime_status NetService::send(uint64_t, const void*, uint32_t) { return PIME_UNSUPPORTED; }
+pime_status NetService::send(uint64_t, const void*, uint32_t, bool) {
+    return PIME_UNSUPPORTED;
+}
 pime_status NetService::close(uint64_t) { return PIME_UNSUPPORTED; }
 void NetService::cancel_generation(const std::string&, uint64_t) {}
 void NetService::pause() {}
@@ -152,7 +156,35 @@ struct NetService::Impl {
     std::unordered_map<CURL*, ActiveHttp> active;
 #endif
 
-#if defined(PIME_HAVE_LWS)
+#if defined(PIME_HAVE_CURL_WS)
+    /* One worker thread per WebSocket: libcurl's connect-only mode plus
+     * curl_ws_send/curl_ws_recv, with a short poll between frames. */
+    struct CurlWs {
+        struct Frame {
+            std::string data;
+            bool binary = false;
+            size_t sent = 0;
+        };
+        uint64_t id = 0;
+        std::string alias;
+        uint64_t generation = 0;
+        std::string url;
+        codec::Value options;
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::deque<Frame> outbox;
+        bool open = false;
+        bool closing = false;
+        bool done = false;
+        uint64_t heartbeat_ms = 15000;
+        uint64_t last_send_ms = 0;
+        std::thread worker;
+    };
+    std::unordered_map<uint64_t, std::shared_ptr<CurlWs>> curl_ws;
+    void curl_ws_loop(std::shared_ptr<CurlWs> conn);
+#endif
+
+#if defined(PIME_HAVE_LWS) && !defined(PIME_HAVE_CURL_WS)
     lws_context* lws_ctx = nullptr;
     std::thread lws_thread;
     struct WsConn {
@@ -161,7 +193,11 @@ struct NetService::Impl {
         uint64_t generation = 0;
         lws* wsi = nullptr;
         std::mutex mutex;
-        std::deque<std::string> outbox;
+        struct Frame {
+            std::string data;
+            bool binary = false;
+        };
+        std::deque<Frame> outbox;
         bool open = false;
         uint64_t heartbeat_ms = 15000;
         uint64_t next_reconnect_ms = 0;
@@ -196,7 +232,7 @@ struct NetService::Impl {
     void finish_http(CURL* easy, CURLcode code);
     void stream_loop(const std::shared_ptr<Stream>& stream);
 #endif
-#if defined(PIME_HAVE_LWS)
+#if defined(PIME_HAVE_LWS) && !defined(PIME_HAVE_CURL_WS)
     void lws_loop();
     void create_ws(const std::string& alias, uint64_t generation, const std::string& url,
                    const codec::Value& options, uint64_t id);
@@ -429,7 +465,196 @@ void NetService::Impl::stream_loop(const std::shared_ptr<Stream>& stream) {
 
 #endif  // PIME_HAVE_CURL
 
-#if defined(PIME_HAVE_LWS)
+#if defined(PIME_HAVE_CURL_WS)
+
+void NetService::Impl::curl_ws_loop(std::shared_ptr<CurlWs> conn) {
+    CURL* easy = curl_easy_init();
+    if (!easy) {
+        codec::Value payload = codec::Value::map_v();
+        payload.set("type", codec::Value::text_v("net.close"));
+        payload.set("id", codec::Value::uint_v(conn->id));
+        payload.set("error", codec::Value::uint_v(PIME_RESOURCE));
+        emit(conn->alias, conn->generation, std::move(payload));
+        conn->done = true;
+        return;
+    }
+
+    curl_slist* headers = nullptr;
+    if (const codec::Value* list = conn->options.find("headers");
+        list && list->is_map()) {
+        for (const auto& entry : list->map) {
+            if (!entry.first.is_text() && !entry.first.is_bytes()) continue;
+            const std::string line =
+                std::string(entry.first.as_text()) + ": " +
+                std::string(entry.second.as_text());
+            headers = curl_slist_append(headers, line.c_str());
+        }
+    }
+
+    curl_easy_setopt(easy, CURLOPT_URL, conn->url.c_str());
+    curl_easy_setopt(easy, CURLOPT_CONNECT_ONLY, 2L);
+    curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, 8000L);
+    curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, 15000L);
+    curl_easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, 2L);
+    if (!config.proxy.empty())
+        curl_easy_setopt(easy, CURLOPT_PROXY, config.proxy.c_str());
+    if (!config.ca_file.empty())
+        curl_easy_setopt(easy, CURLOPT_CAINFO, config.ca_file.c_str());
+    if (!config.client_cert.empty())
+        curl_easy_setopt(easy, CURLOPT_SSLCERT, config.client_cert.c_str());
+    if (!config.client_key.empty())
+        curl_easy_setopt(easy, CURLOPT_SSLKEY, config.client_key.c_str());
+    if (headers) curl_easy_setopt(easy, CURLOPT_HTTPHEADER, headers);
+
+    CURLcode code = curl_easy_perform(easy);
+    long status = 0;
+    curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status);
+    if (code != CURLE_OK || status != 101) {
+        if (headers) curl_slist_free_all(headers);
+        curl_easy_cleanup(easy);
+        std::lock_guard<std::mutex> lock(conn->mutex);
+        conn->done = true;
+        codec::Value payload = codec::Value::map_v();
+        payload.set("type", codec::Value::text_v("net.close"));
+        payload.set("id", codec::Value::uint_v(conn->id));
+        payload.set("error", codec::Value::uint_v(PIME_IO));
+        emit(conn->alias, conn->generation, std::move(payload));
+        return;
+    }
+
+    curl_socket_t socket = CURL_SOCKET_BAD;
+    curl_easy_getinfo(easy, CURLINFO_ACTIVESOCKET, &socket);
+    {
+        std::lock_guard<std::mutex> lock(conn->mutex);
+        conn->open = true;
+        conn->last_send_ms = platform::monotonic_ms();
+    }
+    {
+        codec::Value payload = codec::Value::map_v();
+        payload.set("type", codec::Value::text_v("net.open"));
+        payload.set("id", codec::Value::uint_v(conn->id));
+        emit(conn->alias, conn->generation, std::move(payload));
+    }
+
+    std::vector<uint8_t> buffer(65536);
+    bool close_sent = false;
+    int32_t error = 0;
+    while (!stopping.load()) {
+        bool closing = false;
+        {
+            std::lock_guard<std::mutex> lock(conn->mutex);
+            closing = conn->closing;
+        }
+
+        /* Outbound queue. A frame stays at the front until fully sent. */
+        for (;;) {
+            CurlWs::Frame* frame = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(conn->mutex);
+                if (conn->outbox.empty()) break;
+                frame = &conn->outbox.front();
+            }
+            size_t sent = 0;
+            const unsigned flags = frame->binary ? CURLWS_BINARY : CURLWS_TEXT;
+            const CURLcode send_code = curl_ws_send(
+                easy, frame->data.data() + frame->sent,
+                frame->data.size() - frame->sent, &sent, 0, flags);
+            if (send_code == CURLE_AGAIN) {
+                platform::wait_socket(socket, true, 20);
+                continue;
+            }
+            if (send_code != CURLE_OK) {
+                error = PIME_IO;
+                goto finished;
+            }
+            {
+                std::lock_guard<std::mutex> lock(conn->mutex);
+                frame->sent += sent;
+                conn->last_send_ms = platform::monotonic_ms();
+                if (frame->sent >= frame->data.size())
+                    conn->outbox.pop_front();
+            }
+            if (sent == 0) break;
+        }
+
+        if (closing && !close_sent) {
+            std::lock_guard<std::mutex> lock(conn->mutex);
+            if (!conn->outbox.empty()) continue;
+            size_t sent = 0;
+            curl_ws_send(easy, "", 0, &sent, 0, CURLWS_CLOSE);
+            close_sent = true;
+            continue;
+        }
+        if (close_sent) break;
+
+        {
+            std::lock_guard<std::mutex> lock(conn->mutex);
+            if (platform::monotonic_ms() - conn->last_send_ms >=
+                conn->heartbeat_ms) {
+                size_t sent = 0;
+                curl_ws_send(easy, "", 0, &sent, 0, CURLWS_PING);
+                conn->last_send_ms = platform::monotonic_ms();
+            }
+        }
+
+        size_t received = 0;
+        const struct curl_ws_frame* meta = nullptr;
+        code = curl_ws_recv(easy, buffer.data(), buffer.size(), &received,
+                            &meta);
+        if (code == CURLE_AGAIN) {
+            platform::wait_socket(socket, false, 20);
+            continue;
+        }
+        if (code != CURLE_OK) {
+            error = close_sent ? 0 : PIME_IO;
+            break;
+        }
+        if (!meta) continue;
+        if (meta->flags & CURLWS_CLOSE) break;
+        if (meta->flags & CURLWS_PING) {
+            size_t sent = 0;
+            curl_ws_send(easy, buffer.data(), received, &sent, 0, CURLWS_PONG);
+            continue;
+        }
+        if ((meta->flags & (CURLWS_TEXT | CURLWS_BINARY | CURLWS_CONT)) != 0 &&
+            received > 0) {
+            codec::Value payload = codec::Value::map_v();
+            payload.set("type", codec::Value::text_v("net.data"));
+            payload.set("id", codec::Value::uint_v(conn->id));
+            payload.set("binary",
+                        codec::Value::boolean_v((meta->flags & CURLWS_BINARY) != 0));
+            payload.set("data", codec::Value::bytes(
+                                    std::string_view(
+                                        reinterpret_cast<const char*>(buffer.data()),
+                                        received)));
+            emit(conn->alias, conn->generation, std::move(payload));
+        }
+    }
+
+finished:
+    if (headers) curl_slist_free_all(headers);
+    curl_easy_cleanup(easy);
+    bool was_open = false;
+    {
+        std::lock_guard<std::mutex> lock(conn->mutex);
+        was_open = conn->open;
+        conn->open = false;
+        conn->done = true;
+    }
+    if (was_open) {
+        codec::Value payload = codec::Value::map_v();
+        payload.set("type", codec::Value::text_v("net.close"));
+        payload.set("id", codec::Value::uint_v(conn->id));
+        payload.set("error", codec::Value::uint_v(error));
+        emit(conn->alias, conn->generation, std::move(payload));
+    }
+}
+
+#endif  // PIME_HAVE_CURL_WS
+
+#if defined(PIME_HAVE_LWS) && !defined(PIME_HAVE_CURL_WS)
 
 void NetService::Impl::create_ws(const std::string& alias, uint64_t generation,
                                  const std::string& url, const codec::Value& options,
@@ -497,17 +722,19 @@ int NetService::Impl::ws_callback(lws* wsi, lws_callback_reasons reason, void* u
         }
         case LWS_CALLBACK_CLIENT_WRITEABLE: {
             if (!conn) break;
-            std::string message;
+            WsConn::Frame frame;
             {
                 std::lock_guard<std::mutex> lock(conn->mutex);
                 if (conn->outbox.empty()) break;
-                message = std::move(conn->outbox.front());
+                frame = std::move(conn->outbox.front());
                 conn->outbox.pop_front();
             }
+            const std::string& message = frame.data;
             std::vector<char> buffer(LWS_PRE + message.size());
             std::memcpy(buffer.data() + LWS_PRE, message.data(), message.size());
             lws_write(wsi, reinterpret_cast<unsigned char*>(buffer.data()) + LWS_PRE,
-                      message.size(), LWS_WRITE_TEXT);
+                      message.size(),
+                      frame.binary ? LWS_WRITE_BINARY : LWS_WRITE_TEXT);
             {
                 std::lock_guard<std::mutex> lock(conn->mutex);
                 if (!conn->outbox.empty()) lws_callback_on_writable(wsi);
@@ -604,7 +831,7 @@ NetService::NetService(NetConfig config, EventSink sink)
     impl_->multi = curl_multi_init();
     impl_->http_thread = std::thread([this] { impl_->http_loop(); });
 #endif
-#if defined(PIME_HAVE_LWS)
+#if defined(PIME_HAVE_LWS) && !defined(PIME_HAVE_CURL_WS)
     impl_->lws_thread = std::thread([this] { impl_->lws_loop(); });
 #endif
 }
@@ -619,7 +846,9 @@ pime_status NetService::http(const PluginCapContext& ctx, const codec::Value& re
 #else
     if (!request_id || request.type != codec::Type::Map) return PIME_INVALID;
     const codec::Value* url_value = request.find("url");
-    if (!url_value || !url_value->is_text()) return PIME_INVALID;
+    if (!url_value ||
+        (!url_value->is_text() && !url_value->is_bytes()))
+        return PIME_INVALID;
     std::string url(url_value->as_text());
     pime_status st = impl_->validate_url(url);
     if (st != PIME_OK) return st;
@@ -630,7 +859,9 @@ pime_status NetService::http(const PluginCapContext& ctx, const codec::Value& re
     task.request = request;
     task.url = std::move(url);
     const codec::Value* method = request.find("method");
-    task.method = method && method->is_text() ? std::string(method->as_text()) : "GET";
+    task.method = method && (method->is_text() || method->is_bytes())
+                      ? std::string(method->as_text())
+                      : "GET";
     if (const codec::Value* timeout = request.find("timeout_ms"))
         task.timeout_ms = static_cast<uint32_t>(timeout->as_uint());
     if (const codec::Value* body = request.find("body")) {
@@ -640,7 +871,9 @@ pime_status NetService::http(const PluginCapContext& ctx, const codec::Value& re
     if (const codec::Value* headers = request.find("headers");
         headers && headers->type == codec::Type::Map) {
         for (const auto& kv : headers->map) {
-            if (kv.first.type != codec::Type::Text) continue;
+            if (kv.first.type != codec::Type::Text &&
+                kv.first.type != codec::Type::Bytes)
+                continue;
             task.headers += kv.first.text + ": " + std::string(kv.second.as_text()) + "\r\n";
         }
     }
@@ -706,7 +939,29 @@ pime_status NetService::open(const PluginCapContext& ctx, const std::string& pro
         return PIME_OK;
     }
 #endif
-#if defined(PIME_HAVE_LWS)
+#if defined(PIME_HAVE_CURL_WS)
+    if (proto == "ws" || proto == "wss") {
+        auto conn = std::make_shared<Impl::CurlWs>();
+        conn->id = id;
+        conn->alias = ctx.alias;
+        conn->generation = ctx.generation;
+        conn->url = url;
+        conn->options = options;
+        conn->heartbeat_ms = 15000;
+        if (const codec::Value* hb = options.find("heartbeat_ms"))
+            conn->heartbeat_ms = hb->as_uint();
+        {
+            std::lock_guard<std::mutex> lock(impl_->mutex);
+            impl_->curl_ws[id] = conn;
+        }
+        conn->worker = std::thread(
+            [this, conn] { impl_->curl_ws_loop(conn); });
+        *connection_id = id;
+        return PIME_OK;
+    }
+#endif
+
+#if defined(PIME_HAVE_LWS) && !defined(PIME_HAVE_CURL_WS)
     if (proto == "ws" || proto == "wss") {
         /*
          * Connection creation runs on the lws service thread; the URL and
@@ -736,20 +991,35 @@ pime_status NetService::open(const PluginCapContext& ctx, const std::string& pro
 }
 
 pime_status NetService::send(uint64_t connection_id, const void* data,
-                             uint32_t len) {
+                             uint32_t len, bool binary) {
 #if !defined(PIME_HAVE_CURL) && !defined(PIME_HAVE_LWS)
-    (void)connection_id; (void)data; (void)len;
+    (void)connection_id; (void)data; (void)len; (void)binary;
     return PIME_UNSUPPORTED;
 #else
     if (!data && len != 0) return PIME_INVALID;
-#if defined(PIME_HAVE_LWS)
+#if defined(PIME_HAVE_CURL_WS)
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        auto it = impl_->curl_ws.find(connection_id);
+        if (it != impl_->curl_ws.end()) {
+            auto conn = it->second;
+            std::lock_guard<std::mutex> conn_lock(conn->mutex);
+            if (conn->closing || conn->done) return PIME_CLOSED;
+            conn->outbox.push_back(
+                {std::string(static_cast<const char*>(data), len), binary});
+            return PIME_OK;
+        }
+    }
+#endif
+#if defined(PIME_HAVE_LWS) && !defined(PIME_HAVE_CURL_WS)
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         auto it = impl_->ws_conns.find(connection_id);
         if (it != impl_->ws_conns.end()) {
             auto conn = it->second;
             std::lock_guard<std::mutex> conn_lock(conn->mutex);
-            conn->outbox.emplace_back(static_cast<const char*>(data), len);
+            conn->outbox.push_back(
+                {std::string(static_cast<const char*>(data), len), binary});
             if (conn->wsi) lws_callback_on_writable(conn->wsi);
             return PIME_OK;
         }
@@ -779,7 +1049,23 @@ pime_status NetService::close(uint64_t connection_id) {
         if (stream->thread.joinable()) stream->thread.join();
         return PIME_OK;
     }
-#if defined(PIME_HAVE_LWS)
+#if defined(PIME_HAVE_CURL_WS)
+    std::shared_ptr<Impl::CurlWs> curl_conn;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        auto it = impl_->curl_ws.find(connection_id);
+        if (it != impl_->curl_ws.end()) curl_conn = it->second;
+    }
+    if (curl_conn) {
+        {
+            std::lock_guard<std::mutex> lock(curl_conn->mutex);
+            curl_conn->closing = true;
+        }
+        curl_conn->cv.notify_all();
+        return PIME_OK;
+    }
+#endif
+#if defined(PIME_HAVE_LWS) && !defined(PIME_HAVE_CURL_WS)
     std::shared_ptr<Impl::WsConn> conn;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -814,7 +1100,16 @@ void NetService::cancel_generation(const std::string& alias, uint64_t generation
                 ++it;
             }
         }
-#if defined(PIME_HAVE_LWS)
+#if defined(PIME_HAVE_CURL_WS)
+        for (auto& entry : impl_->curl_ws) {
+            if (entry.second->alias == alias &&
+                entry.second->generation == generation) {
+                std::lock_guard<std::mutex> lock(entry.second->mutex);
+                entry.second->closing = true;
+            }
+        }
+#endif
+#if defined(PIME_HAVE_LWS) && !defined(PIME_HAVE_CURL_WS)
         for (auto it = impl_->ws_conns.begin(); it != impl_->ws_conns.end();) {
             if (it->second->alias == alias && it->second->generation == generation) {
                 impl_->ws_graveyard.push_back(it->second);
@@ -843,8 +1138,10 @@ void NetService::set_network_state(uint32_t state) { impl_->network_state.store(
 
 uint64_t NetService::open_streams() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-#if defined(PIME_HAVE_LWS)
+#if defined(PIME_HAVE_LWS) && !defined(PIME_HAVE_CURL_WS)
     return impl_->streams.size() + impl_->ws_conns.size();
+#elif defined(PIME_HAVE_CURL_WS)
+    return impl_->streams.size() + impl_->curl_ws.size();
 #else
     return impl_->streams.size();
 #endif
@@ -864,9 +1161,28 @@ void NetService::shutdown() {
         }
         impl_->streams.clear();
     }
+#endif
+#if defined(PIME_HAVE_CURL_WS)
+    std::vector<std::shared_ptr<Impl::CurlWs>> curls;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        for (auto& kv : impl_->curl_ws) {
+            {
+                std::lock_guard<std::mutex> conn_lock(kv.second->mutex);
+                kv.second->closing = true;
+            }
+            kv.second->cv.notify_all();
+            curls.push_back(kv.second);
+        }
+        impl_->curl_ws.clear();
+    }
+    for (auto& conn : curls)
+        if (conn->worker.joinable()) conn->worker.join();
+#endif
+#if defined(PIME_HAVE_CURL)
     curl_global_cleanup();
 #endif
-#if defined(PIME_HAVE_LWS)
+#if defined(PIME_HAVE_LWS) && !defined(PIME_HAVE_CURL_WS)
     if (impl_->lws_thread.joinable()) impl_->lws_thread.join();
 #endif
 }

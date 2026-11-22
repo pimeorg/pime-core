@@ -38,6 +38,7 @@ set(PIME_SOURCES
     src/util/utf8.cpp
 
     src/codec/cbor.cpp
+    src/codec/json.cpp
     src/codec/manifest.cpp
     src/codec/package.cpp
     src/codec/signature.cpp
@@ -159,10 +160,47 @@ if(OpenSSL_FOUND)
     target_link_libraries(pime_core PRIVATE OpenSSL::Crypto)
 endif()
 
-find_package(CURL QUIET)
-if(CURL_FOUND)
-    target_compile_definitions(pime_core PRIVATE PIME_HAVE_CURL)
-    target_link_libraries(pime_core PRIVATE CURL::libcurl)
+# Hosts that bundle their own transport (Android) pass an imported target
+# instead of relying on a system package; the same net.cpp code is used.
+if(PIME_CURL_TARGET)
+    target_compile_definitions(pime_core PRIVATE PIME_HAVE_CURL PIME_HAVE_CURL_WS)
+    target_link_libraries(pime_core PRIVATE ${PIME_CURL_TARGET})
+    if(PIME_CURL_INCLUDE_DIR)
+        target_include_directories(pime_core PRIVATE ${PIME_CURL_INCLUDE_DIR})
+    endif()
+else()
+    find_package(CURL QUIET)
+    if(CURL_FOUND)
+        target_compile_definitions(pime_core PRIVATE PIME_HAVE_CURL)
+        if(NOT CURL_VERSION_STRING VERSION_LESS 7.86)
+            target_compile_definitions(pime_core PRIVATE PIME_HAVE_CURL_WS)
+        endif()
+        target_link_libraries(pime_core PRIVATE CURL::libcurl)
+    endif()
+endif()
+
+if(PIME_ZLIB_TARGET)
+    target_compile_definitions(pime_core PRIVATE PIME_HAVE_ZLIB)
+    target_link_libraries(pime_core PRIVATE ${PIME_ZLIB_TARGET})
+    if(PIME_ZLIB_INCLUDE_DIR)
+        target_include_directories(pime_core PRIVATE ${PIME_ZLIB_INCLUDE_DIR})
+    endif()
+else()
+    find_package(ZLIB QUIET)
+    if(ZLIB_FOUND)
+        target_compile_definitions(pime_core PRIVATE PIME_HAVE_ZLIB)
+        target_link_libraries(pime_core PRIVATE ZLIB::ZLIB)
+    endif()
+endif()
+
+# Hosts that bundle mbedTLS (Android, via curl) also get HMAC/digests; the
+# crypto capability then matches the desktop OpenSSL build.
+if(PIME_MBEDTLS_TARGET)
+    target_compile_definitions(pime_core PRIVATE PIME_HAVE_MBEDTLS)
+    target_link_libraries(pime_core PRIVATE ${PIME_MBEDTLS_TARGET})
+    if(PIME_MBEDTLS_INCLUDE_DIR)
+        target_include_directories(pime_core PRIVATE ${PIME_MBEDTLS_INCLUDE_DIR})
+    endif()
 endif()
 
 find_path(PIME_LWS_INCLUDE_DIR libwebsockets.h)
@@ -196,20 +234,29 @@ if(PIME_BUILD_WASM)
 endif()
 
 if(PIME_BUILD_LUA)
-    find_package(Lua 5.4 QUIET)
-    if(NOT Lua_FOUND)
-        message(FATAL_ERROR "PIME_BUILD_LUA requires Lua 5.4")
+    if(PIME_LUA_TARGET)
+        target_compile_definitions(pime_core PRIVATE PIME_BUILD_LUA)
+        target_sources(pime_core PRIVATE src/host/lua/lua_instance.cpp)
+        target_link_libraries(pime_core PRIVATE ${PIME_LUA_TARGET})
+        target_include_directories(pime_core PRIVATE
+            ${PIME_LUA_INCLUDE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/sdk/lua)
+    else()
+        find_package(Lua 5.4 QUIET)
+        if(NOT Lua_FOUND)
+            message(FATAL_ERROR "PIME_BUILD_LUA requires Lua 5.4")
+        endif()
+        target_compile_definitions(pime_core PRIVATE PIME_BUILD_LUA)
+        target_sources(pime_core PRIVATE src/host/lua/lua_instance.cpp)
+        target_link_libraries(pime_core PRIVATE ${LUA_LIBRARIES})
+        target_include_directories(pime_core PRIVATE
+            ${LUA_INCLUDE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/sdk/lua)
     endif()
-    target_compile_definitions(pime_core PRIVATE PIME_BUILD_LUA)
-    target_sources(pime_core PRIVATE src/host/lua/lua_instance.cpp)
-    target_link_libraries(pime_core PRIVATE ${LUA_LIBRARIES})
-    target_include_directories(pime_core PRIVATE
-        ${LUA_INCLUDE_DIR}
-        ${CMAKE_CURRENT_SOURCE_DIR}/sdk/lua)
 endif()
 
 if(WIN32)
-    target_link_libraries(pime_core PRIVATE bcrypt)
+    target_link_libraries(pime_core PRIVATE bcrypt ws2_32)
 endif()
 
 set_target_properties(pime_core PROPERTIES

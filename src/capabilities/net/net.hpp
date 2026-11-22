@@ -44,7 +44,9 @@ public:
     pime_status open(const PluginCapContext& ctx, const std::string& proto,
                      const std::string& url, const codec::Value& options,
                      uint64_t* connection_id);
-    pime_status send(uint64_t connection_id, const void* data, uint32_t len);
+    /* binary selects a WS binary frame instead of a text frame. */
+    pime_status send(uint64_t connection_id, const void* data, uint32_t len,
+                     bool binary = false);
     pime_status close(uint64_t connection_id);
 
     void cancel_generation(const std::string& alias, uint64_t generation);

@@ -19,3 +19,6 @@
 - [x] examples：参考插件与最小宿主
 - [x] README / LICENSE / PROGRESS / CI / 代码风格配置
 - [x] 真实 WAMR 2.4.1 联调：五插件链在宿主上加载、build/activate、`nihao` → `你好`
+- [x] Lua 5.4.8 + curl-ws + zlib + mbedTLS 静态链入（Android 宿主导入目标）
+- [x] `pime.json` / `pime.compress` / WS 二进制帧 / `audio.capture_*`
+- [x] 云端 ASR Lua 插件（火山 bigmodel_async、腾讯 V2、阿里百炼 FunASR）实机跑通

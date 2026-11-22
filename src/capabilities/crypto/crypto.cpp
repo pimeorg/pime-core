@@ -15,6 +15,10 @@
 #include <openssl/x509_vfy.h>
 #endif
 
+#if defined(PIME_HAVE_MBEDTLS) && !defined(PIME_HAVE_OPENSSL)
+#include <mbedtls/md.h>
+#endif
+
 namespace pime::cap::crypto {
 
 namespace {
@@ -34,6 +38,19 @@ const EVP_MD* digest_for(const std::string& alg) {
     if (name.find("sha384") != std::string::npos) return EVP_sha384();
     if (name.find("sha512") != std::string::npos) return EVP_sha512();
     if (name.find("sha1") != std::string::npos) return EVP_sha1();
+    return nullptr;
+}
+#elif defined(PIME_HAVE_MBEDTLS)
+/* Hosts without a system TLS stack (Android) vendor mbedTLS for curl; reuse
+ * it so hmac/sha1 and friends behave the same on every platform. */
+const mbedtls_md_info_t* digest_for(const std::string& alg) {
+    const std::string name = normalize_alg(alg);
+    if (name.find("sha256") != std::string::npos) return mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (name.find("sha384") != std::string::npos) return mbedtls_md_info_from_type(MBEDTLS_MD_SHA384);
+    if (name.find("sha512") != std::string::npos) return mbedtls_md_info_from_type(MBEDTLS_MD_SHA512);
+    if (name.find("sha224") != std::string::npos) return mbedtls_md_info_from_type(MBEDTLS_MD_SHA224);
+    if (name.find("sha1") != std::string::npos) return mbedtls_md_info_from_type(MBEDTLS_MD_SHA1);
+    if (name == "md5") return mbedtls_md_info_from_type(MBEDTLS_MD_MD5);
     return nullptr;
 }
 #endif
@@ -76,6 +93,13 @@ pime_status digest(const std::string& alg, const uint8_t* data, size_t len,
     }
     EVP_MD_CTX_free(ctx);
     return status;
+#elif defined(PIME_HAVE_MBEDTLS)
+    const mbedtls_md_info_t* info = digest_for(name);
+    if (!info) return PIME_UNSUPPORTED;
+    unsigned char buffer[MBEDTLS_MD_MAX_SIZE];
+    if (mbedtls_md(info, data, len, buffer) != 0) return PIME_RESOURCE;
+    out->assign(buffer, buffer + mbedtls_md_get_size(info));
+    return PIME_OK;
 #else
     (void)name;
     return PIME_UNSUPPORTED;
@@ -93,6 +117,14 @@ pime_status mac(const std::string& alg, const std::vector<uint8_t>& key,
     if (!HMAC(md, key.data(), static_cast<int>(key.size()), data, len, buffer, &size))
         return PIME_RESOURCE;
     out->assign(buffer, buffer + size);
+    return PIME_OK;
+#elif defined(PIME_HAVE_MBEDTLS)
+    const mbedtls_md_info_t* info = digest_for(alg);
+    if (!info) return PIME_UNSUPPORTED;
+    unsigned char buffer[MBEDTLS_MD_MAX_SIZE];
+    if (mbedtls_md_hmac(info, key.data(), key.size(), data, len, buffer) != 0)
+        return PIME_RESOURCE;
+    out->assign(buffer, buffer + mbedtls_md_get_size(info));
     return PIME_OK;
 #else
     (void)alg;

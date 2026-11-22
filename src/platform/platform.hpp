@@ -21,6 +21,10 @@ void yield_thread();
 
 pime_status random_bytes(uint8_t* out, size_t len);
 
+/* Waits for a socket to become readable (or writable). Returns false on
+ * timeout or error. Used by the transport adapters; no blocking fd I/O. */
+bool wait_socket(intptr_t fd, bool for_write, uint32_t timeout_ms);
+
 /* filesystem */
 struct DirEntry {
     std::string name;

@@ -34,7 +34,8 @@ enum class HostKind : uint8_t {
     Thread,
     Log,
     Metric,
-    Random
+    Random,
+    Compress
 };
 
 enum class WorkspaceOp : uint8_t { Get = 0, Set = 1 };
@@ -112,6 +113,7 @@ enum class ThreadOp : uint8_t {
 };
 enum class LogOp : uint8_t { Write = 0 };
 enum class MetricOp : uint8_t { Add = 0, Set, Get, Snapshot };
+enum class CompressOp : uint8_t { Gzip = 0, Gunzip = 1 };
 
 /* Context passed to the bridge for one plugin call. */
 struct HostCallContext {

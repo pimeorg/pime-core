@@ -23,6 +23,7 @@ extern "C" {
 
 #include "capabilities/cap_context.hpp"
 #include "codec/cbor.hpp"
+#include "codec/json.hpp"
 #include "platform/platform.hpp"
 #include "phl/context_cache.hpp"
 #include "util/result.hpp"
@@ -46,43 +47,16 @@ public:
           bridge_(bridge),
           alias_(std::move(alias)),
           generation_(generation),
+          memory_mb_(memory_mb),
           memory_limit_(static_cast<size_t>(memory_mb) * 1024u * 1024u),
-          instruction_budget_(instructions) {}
+          instruction_budget_(instructions),
+          instructions_(instructions) {}
 
     ~LuaInstance() override { shutdown(); }
 
     pime_status init(const std::vector<uint8_t>& config) override {
-        state_ = lua_newstate(&LuaInstance::allocate, this);
-        if (!state_) return PIME_NO_MEMORY;
-        luaL_openlibs(state_);
-
-        /* Remove anything that touches the filesystem, processes or the
-         * package loader. */
-        for (const char* name : {"dofile", "loadfile", "load", "require",
-                                 "collectgarbage", "io", "os", "package",
-                                 "debug"}) {
-            lua_pushnil(state_);
-            lua_setglobal(state_, name);
-        }
-
-        lua_pushlightuserdata(state_, this);
-        lua_setfield(state_, LUA_REGISTRYINDEX, kSelf);
-        register_api(state_);
-
-        lua_sethook(state_, &LuaInstance::hook, LUA_MASKCOUNT,
-                    kHookInstructions);
-
-        const std::string path = platform::path_join(dir_, "plugin.lua");
-        std::string text;
-        if (platform::read_text_file(path, &text) != PIME_OK)
-            return PIME_NOT_FOUND;
-        if (luaL_loadbuffer(state_, text.data(), text.size(), "plugin.lua") !=
-            LUA_OK) {
-            error_ = lua_tostring(state_, -1);
-            lua_pop(state_, 1);
-            return PIME_CORRUPT;
-        }
-        if (!protected_call(0, 0)) return PIME_CORRUPT;
+        const pime_status opened = open_state();
+        if (opened != PIME_OK) return opened;
 
         Value config_value;
         if (codec::decode(config.data(), config.size(), &config_value) ==
@@ -125,6 +99,15 @@ public:
         host_caps_ = host_caps;
     }
 
+    /* Each plugin thread gets its own lua_State; the entry function runs
+     * there with the thread id as argument until it returns. State is not
+     * shared between threads: use thread messages, channels or the
+     * workspace to communicate. */
+    phl::PluginThread::Entry thread_entry(const std::string& entry,
+                                          std::string* error) override;
+
+    void run_thread(const std::string& entry, uint64_t tid);
+
     void shutdown() override {
         if (!state_) return;
         lua_getglobal(state_, "pime");
@@ -144,6 +127,43 @@ public:
     }
 
     bool alive() const override { return state_ != nullptr; }
+
+    /* Creates the sandboxed state and loads plugin.lua into it. The module
+     * top level runs once per state (main state and every plugin thread). */
+    pime_status open_state() {
+        state_ = lua_newstate(&LuaInstance::allocate, this);
+        if (!state_) return PIME_NO_MEMORY;
+        luaL_openlibs(state_);
+
+        /* Remove anything that touches the filesystem, processes or the
+         * package loader. */
+        for (const char* name : {"dofile", "loadfile", "load", "require",
+                                 "collectgarbage", "io", "os", "package",
+                                 "debug"}) {
+            lua_pushnil(state_);
+            lua_setglobal(state_, name);
+        }
+
+        lua_pushlightuserdata(state_, this);
+        lua_setfield(state_, LUA_REGISTRYINDEX, kSelf);
+        register_api(state_);
+
+        lua_sethook(state_, &LuaInstance::hook, LUA_MASKCOUNT,
+                    kHookInstructions);
+
+        const std::string path = platform::path_join(dir_, "plugin.lua");
+        std::string text;
+        if (platform::read_text_file(path, &text) != PIME_OK)
+            return PIME_NOT_FOUND;
+        if (luaL_loadbuffer(state_, text.data(), text.size(), "plugin.lua") !=
+            LUA_OK) {
+            error_ = lua_tostring(state_, -1);
+            lua_pop(state_, 1);
+            return PIME_CORRUPT;
+        }
+        if (!protected_call(0, 0)) return PIME_CORRUPT;
+        return PIME_OK;
+    }
 
     HostCallContext context() const {
         HostCallContext call;
@@ -278,9 +298,12 @@ private:
                 return Value::float_v(lua_tonumber(L, index));
             }
             case LUA_TSTRING: {
+                /* Lua strings carry arbitrary bytes (PCM, gzip, Opus, JSON);
+                 * CBOR byte strings are the only lossless mapping. Text fields
+                 * are produced by the explicit string_field helpers above. */
                 size_t length = 0;
                 const char* data = lua_tolstring(L, index, &length);
-                return Value::text_v(std::string_view(data, length));
+                return Value::bytes(std::string_view(data, length));
             }
             case LUA_TTABLE: {
                 const lua_Unsigned length = lua_rawlen(L, index);
@@ -407,6 +430,9 @@ private:
     static int l_net_open(lua_State* L);
     static int l_net_send(lua_State* L);
     static int l_net_close(lua_State* L);
+    static int l_compress(lua_State* L);
+    static int l_json_encode(lua_State* L);
+    static int l_json_decode(lua_State* L);
     static int l_crypto(lua_State* L);
     static int l_crypto_unsupported(lua_State* L);
     static int l_audio(lua_State* L);
@@ -468,6 +494,7 @@ private:
     size_t used_ = 0;
     size_t memory_limit_ = 0;
     uint64_t instruction_budget_ = 0;
+    uint64_t instructions_ = 0;
     std::string error_;
     uint64_t session_id_ = 0;
     bool secure_ = false;
@@ -484,6 +511,40 @@ void register_table(lua_State* L, const char* name, const luaL_Reg* entries) {
 }
 
 }  // namespace
+
+/* ---- threads ---------------------------------------------------------- */
+
+phl::PluginThread::Entry LuaInstance::thread_entry(const std::string& entry,
+                                                   std::string* error) {
+    if (entry.empty()) {
+        if (error) *error = "empty thread entry";
+        return {};
+    }
+    auto thread_state = std::make_shared<LuaInstance>(
+        dir_, caps_, bridge_, alias_, generation_, memory_mb_, instructions_);
+    thread_state->session_id_ = session_id_;
+    thread_state->secure_ = secure_;
+    thread_state->host_caps_ = host_caps_;
+    return [thread_state, entry](phl::PluginThread& thread) {
+        thread_state->run_thread(entry, thread.id());
+    };
+}
+
+void LuaInstance::run_thread(const std::string& entry, uint64_t tid) {
+    if (open_state() != PIME_OK) return;
+    lua_getglobal(state_, entry.c_str());
+    if (!lua_isfunction(state_, -1)) {
+        error_ = "thread entry not found: " + entry;
+        lua_pop(state_, 1);
+        lua_close(state_);
+        state_ = nullptr;
+        return;
+    }
+    lua_pushinteger(state_, static_cast<lua_Integer>(tid));
+    protected_call(1, 0);
+    lua_close(state_);
+    state_ = nullptr;
+}
 
 /* ---- workspace / store ----------------------------------------------- */
 
@@ -821,23 +882,26 @@ int LuaInstance::l_caps_list(lua_State* L) {
 int LuaInstance::l_log(lua_State* L) {
     LuaInstance* self = require(L);
     int level = PIME_LOG_INFO;
+    /* Called through the pime.log table's __call, the table itself is the
+     * first argument; the level/tag/message start one slot later. */
     int tag_index = 1;
     int msg_index = 2;
     if (lua_toboolean(L, lua_upvalueindex(2))) {
         level = static_cast<int>(lua_tointeger(L, lua_upvalueindex(1)));
-    } else if (lua_type(L, 1) == LUA_TNUMBER) {
-        level = static_cast<int>(lua_tointeger(L, 1));
-        tag_index = 2;
-        msg_index = 3;
     } else {
-        const std::string name = to_string(L, 1);
-        if (name == "error") level = PIME_LOG_ERROR;
-        else if (name == "warn") level = PIME_LOG_WARN;
-        else if (name == "debug") level = PIME_LOG_DEBUG;
-        else if (name == "trace") level = PIME_LOG_TRACE;
-        else level = PIME_LOG_INFO;
-        tag_index = 2;
-        msg_index = 3;
+        const int first = lua_istable(L, 1) ? 2 : 1;
+        if (lua_type(L, first) == LUA_TNUMBER) {
+            level = static_cast<int>(lua_tointeger(L, first));
+        } else {
+            const std::string name = to_string(L, first);
+            if (name == "error") level = PIME_LOG_ERROR;
+            else if (name == "warn") level = PIME_LOG_WARN;
+            else if (name == "debug") level = PIME_LOG_DEBUG;
+            else if (name == "trace") level = PIME_LOG_TRACE;
+            else level = PIME_LOG_INFO;
+        }
+        tag_index = first + 1;
+        msg_index = first + 2;
     }
     Value request = Value::map_v();
     request.set("level", Value::uint_v(static_cast<uint64_t>(level)));
@@ -893,9 +957,16 @@ int LuaInstance::l_net_open(lua_State* L) {
 
 int LuaInstance::l_net_send(lua_State* L) {
     LuaInstance* self = require(L);
+    bool binary = lua_tointeger(L, lua_upvalueindex(1)) != 0;
+    if (lua_istable(L, 3)) {
+        lua_getfield(L, 3, "binary");
+        if (!lua_isnil(L, -1)) binary = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+    }
     Value request = Value::map_v();
     request.set("id", Value::uint_v(handle_arg(L, 1)));
     request.set("data", to_value(L, 2));
+    request.set("binary", Value::boolean_v(binary));
     Value result;
     const pime_status status = self->invoke_value(
         HostKind::Net, static_cast<uint8_t>(NetOp::Send), request, &result);
@@ -913,6 +984,43 @@ int LuaInstance::l_net_close(lua_State* L) {
         HostKind::Net, static_cast<uint8_t>(NetOp::Close), request, &result);
     if (status != PIME_OK) return push_result(L, status, result);
     lua_pushboolean(L, 1);
+    return 1;
+}
+
+/* ---- compress --------------------------------------------------------- */
+
+int LuaInstance::l_compress(lua_State* L) {
+    LuaInstance* self = require(L);
+    const int op = static_cast<int>(lua_tointeger(L, lua_upvalueindex(1)));
+    Value request = Value::map_v();
+    request.set("data", to_value(L, 1));
+    Value result;
+    return push_result(
+        L, self->invoke_value(HostKind::Compress, static_cast<uint8_t>(op),
+                              request, &result),
+        result);
+}
+
+/* ---- json ------------------------------------------------------------- */
+
+int LuaInstance::l_json_encode(lua_State* L) {
+    const Value value = to_value(L, 1);
+    std::string text;
+    codec::encode_json(value, &text);
+    lua_pushlstring(L, text.data(), text.size());
+    return 1;
+}
+
+int LuaInstance::l_json_decode(lua_State* L) {
+    const std::string text = to_string(L, 1);
+    Value value;
+    const pime_status status = codec::decode_json(text, &value);
+    if (status != PIME_OK) {
+        lua_pushnil(L);
+        lua_pushstring(L, status_name(status));
+        return 2;
+    }
+    push_value(L, value);
     return 1;
 }
 
@@ -1563,9 +1671,31 @@ void LuaInstance::register_api(lua_State* L) {
     lua_setfield(L, -2, "open");
     lua_pushcfunction(L, l_net_send);
     lua_setfield(L, -2, "send");
+    lua_pushinteger(L, 0);
+    lua_pushcclosure(L, l_net_send, 1);
+    lua_setfield(L, -2, "send_text");
+    lua_pushinteger(L, 1);
+    lua_pushcclosure(L, l_net_send, 1);
+    lua_setfield(L, -2, "send_binary");
     lua_pushcfunction(L, l_net_close);
     lua_setfield(L, -2, "close");
     lua_setfield(L, -2, "net");
+
+    lua_newtable(L);
+    lua_pushinteger(L, static_cast<lua_Integer>(CompressOp::Gzip));
+    lua_pushcclosure(L, l_compress, 1);
+    lua_setfield(L, -2, "gzip");
+    lua_pushinteger(L, static_cast<lua_Integer>(CompressOp::Gunzip));
+    lua_pushcclosure(L, l_compress, 1);
+    lua_setfield(L, -2, "gunzip");
+    lua_setfield(L, -2, "compress");
+
+    lua_newtable(L);
+    lua_pushcfunction(L, l_json_encode);
+    lua_setfield(L, -2, "encode");
+    lua_pushcfunction(L, l_json_decode);
+    lua_setfield(L, -2, "decode");
+    lua_setfield(L, -2, "json");
 
     lua_newtable(L);
     const char* crypto_names[] = {"digest", "mac",     "cipher", "decrypt",
