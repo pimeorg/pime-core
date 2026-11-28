@@ -258,6 +258,7 @@ private:
                 if (!out_offset_) {
                     st = PIME_NO_MEMORY;
                 } else {
+                    argv[2] = static_cast<uint32_t>(out_offset_);
                     argv[3] = out_cap_;
                     ok = wasm_runtime_call_wasm(exec_env_, func, 5, argv);
                     st = ok ? static_cast<pime_status>(argv[0]) : PIME_CORRUPT;
