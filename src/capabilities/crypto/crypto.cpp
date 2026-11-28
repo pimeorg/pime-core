@@ -19,6 +19,11 @@
 #include <mbedtls/md.h>
 #endif
 
+#if defined(_WIN32) && !defined(PIME_HAVE_OPENSSL)
+#include <windows.h>
+#include <bcrypt.h>
+#endif
+
 namespace pime::cap::crypto {
 
 namespace {
@@ -59,6 +64,16 @@ const mbedtls_md_info_t* digest_for(const std::string& alg) {
 
 bool have_openssl() {
 #if defined(PIME_HAVE_OPENSSL)
+    return true;
+#else
+    return false;
+#endif
+}
+
+/* AES-GCM is available through OpenSSL or, on Windows, CNG (BCrypt). The
+ * store only needs AEAD; digests and signatures stay OpenSSL/mbedTLS-only. */
+bool have_aead() {
+#if defined(PIME_HAVE_OPENSSL) || defined(_WIN32)
     return true;
 #else
     return false;
@@ -181,6 +196,51 @@ pime_status aead_encrypt(const std::string& alg,
     }
     EVP_CIPHER_CTX_free(ctx);
     return status;
+#elif defined(_WIN32)
+    if (normalize_alg(alg) != "aes-256-gcm") return PIME_UNSUPPORTED;
+    if (key.size() != 32 || iv.size() != 12) return PIME_INVALID;
+
+    BCRYPT_ALG_HANDLE alg_handle = nullptr;
+    BCRYPT_KEY_HANDLE key_handle = nullptr;
+    NTSTATUS status = BCryptOpenAlgorithmProvider(
+        &alg_handle, BCRYPT_AES_ALGORITHM, nullptr, 0);
+    if (status < 0) return PIME_RESOURCE;
+    status = BCryptSetProperty(
+        alg_handle, BCRYPT_CHAINING_MODE,
+        reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(BCRYPT_CHAIN_MODE_GCM)),
+        static_cast<ULONG>(sizeof(BCRYPT_CHAIN_MODE_GCM)), 0);
+    if (status >= 0) {
+        status = BCryptGenerateSymmetricKey(
+            alg_handle, &key_handle, nullptr, 0,
+            const_cast<PUCHAR>(key.data()), static_cast<ULONG>(key.size()), 0);
+    }
+
+    pime_status result = PIME_RESOURCE;
+    if (status >= 0) {
+        ciphertext->resize(len);
+        unsigned char tag_buf[16];
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+        BCRYPT_INIT_AUTH_MODE_INFO(info);
+        info.pbNonce = const_cast<PUCHAR>(iv.data());
+        info.cbNonce = static_cast<ULONG>(iv.size());
+        info.pbAuthData = aad.empty() ? nullptr : const_cast<PUCHAR>(aad.data());
+        info.cbAuthData = static_cast<ULONG>(aad.size());
+        info.pbTag = tag_buf;
+        info.cbTag = sizeof(tag_buf);
+        ULONG produced = 0;
+        status = BCryptEncrypt(
+            key_handle, const_cast<PUCHAR>(plaintext), static_cast<ULONG>(len),
+            &info, nullptr, 0, ciphertext->data(),
+            static_cast<ULONG>(ciphertext->size()), &produced, 0);
+        if (status >= 0) {
+            ciphertext->resize(produced);
+            tag->assign(tag_buf, tag_buf + sizeof(tag_buf));
+            result = PIME_OK;
+        }
+    }
+    if (key_handle) BCryptDestroyKey(key_handle);
+    if (alg_handle) BCryptCloseAlgorithmProvider(alg_handle, 0);
+    return result;
 #else
     (void)alg; (void)key; (void)iv; (void)aad; (void)plaintext; (void)len;
     return PIME_UNSUPPORTED;
@@ -230,6 +290,52 @@ pime_status aead_decrypt(const std::string& alg,
     }
     EVP_CIPHER_CTX_free(ctx);
     return status;
+#elif defined(_WIN32)
+    if (normalize_alg(alg) != "aes-256-gcm") return PIME_UNSUPPORTED;
+    if (key.size() != 32 || iv.size() != 12 || tag.size() != 16)
+        return PIME_INVALID;
+
+    BCRYPT_ALG_HANDLE alg_handle = nullptr;
+    BCRYPT_KEY_HANDLE key_handle = nullptr;
+    NTSTATUS status = BCryptOpenAlgorithmProvider(
+        &alg_handle, BCRYPT_AES_ALGORITHM, nullptr, 0);
+    if (status < 0) return PIME_RESOURCE;
+    status = BCryptSetProperty(
+        alg_handle, BCRYPT_CHAINING_MODE,
+        reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(BCRYPT_CHAIN_MODE_GCM)),
+        static_cast<ULONG>(sizeof(BCRYPT_CHAIN_MODE_GCM)), 0);
+    if (status >= 0) {
+        status = BCryptGenerateSymmetricKey(
+            alg_handle, &key_handle, nullptr, 0,
+            const_cast<PUCHAR>(key.data()), static_cast<ULONG>(key.size()), 0);
+    }
+
+    pime_status result = PIME_RESOURCE;
+    if (status >= 0) {
+        plaintext->resize(len);
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+        BCRYPT_INIT_AUTH_MODE_INFO(info);
+        info.pbNonce = const_cast<PUCHAR>(iv.data());
+        info.cbNonce = static_cast<ULONG>(iv.size());
+        info.pbAuthData = aad.empty() ? nullptr : const_cast<PUCHAR>(aad.data());
+        info.cbAuthData = static_cast<ULONG>(aad.size());
+        info.pbTag = const_cast<PUCHAR>(tag.data());
+        info.cbTag = static_cast<ULONG>(tag.size());
+        ULONG produced = 0;
+        status = BCryptDecrypt(
+            key_handle, const_cast<PUCHAR>(ciphertext), static_cast<ULONG>(len),
+            &info, nullptr, 0, plaintext->data(),
+            static_cast<ULONG>(plaintext->size()), &produced, 0);
+        if (status >= 0) {
+            plaintext->resize(produced);
+            result = PIME_OK;
+        } else {
+            result = PIME_CORRUPT;
+        }
+    }
+    if (key_handle) BCryptDestroyKey(key_handle);
+    if (alg_handle) BCryptCloseAlgorithmProvider(alg_handle, 0);
+    return result;
 #else
     (void)alg; (void)key; (void)iv; (void)aad; (void)ciphertext; (void)len;
     (void)tag;

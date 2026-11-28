@@ -91,7 +91,7 @@ Store::Namespace* Store::load_locked(const PluginCapContext& ctx) {
 
 pime_status Store::save_locked(const PluginCapContext& ctx, Namespace& ns) {
     if (key_.size() != 32) return PIME_DENIED;
-    if (!crypto::have_openssl()) return PIME_UNSUPPORTED;
+    if (!crypto::have_aead()) return PIME_UNSUPPORTED;
     codec::Value root = codec::Value::map_v();
     for (const auto& kv : ns.data) root.set(kv.first, codec::Value::bytes(kv.second));
     std::vector<uint8_t> plaintext;

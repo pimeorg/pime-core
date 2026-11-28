@@ -166,6 +166,18 @@ public:
     pime_status audio_route(uint32_t route);
     pime_status permission(const std::string& capability, bool granted);
 
+    /* Host-side plugin KV access. The alias must name an item in the active
+     * generation so the store sees the same limits/schema as the plugin. */
+    pime_status store_scan(const std::string& alias, const std::string& prefix,
+                           uint32_t limit,
+                           std::vector<std::pair<std::string, std::string>>* out);
+    pime_status store_set(const std::string& alias, const std::string& key,
+                          std::string value);
+    pime_status store_del(const std::string& alias, const std::string& key,
+                          bool* deleted);
+    pime_status store_flush(const std::string& alias);
+    pime_status store_flush_all();
+
     pime_status plugin_load(const std::string& package_dir);
     pime_status plugin_unload(const std::string& id, const std::string& version);
     pime_status plugin_enable(const std::string& id, const std::string& version,
@@ -218,6 +230,9 @@ private:
     phl::ContextCache* ctx_cache(uint64_t session_id);
     Generation* active_gen();
     ChainItem* chain_item(Generation* generation, const std::string& alias);
+    /* Permissions are keyed by alias, so retiring one generation must not
+     * drop an alias another live generation still uses. */
+    void release_alias(Generation* excluding, const std::string& alias);
     void setup_host_calls();
 
     /* plugin / generation helpers */

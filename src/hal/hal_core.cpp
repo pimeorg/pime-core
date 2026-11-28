@@ -3,6 +3,7 @@
 #include <pime/version.h>
 
 #include <new>
+#include <utility>
 
 using namespace pime;
 
@@ -169,6 +170,81 @@ pime_status pime_core_permission(pime_core* core, const char* capability,
     if (status != PIME_OK) return status;
     if (name.empty()) return PIME_INVALID;
     return core->impl->permission(name, granted != 0);
+}
+
+pime_status pime_core_store_scan(pime_core* core, const char* alias,
+                                 uint32_t alias_len, const char* prefix,
+                                 uint32_t prefix_len, uint32_t limit,
+                                 pime_store_entry_fn fn, void* ud) {
+    if (!core || !core->impl) return PIME_INVALID;
+    std::string alias_text;
+    std::string prefix_text;
+    pime_status status = hal::copy_text(alias, alias_len, &alias_text);
+    if (status != PIME_OK) return status;
+    status = hal::copy_text(prefix, prefix_len, &prefix_text);
+    if (status != PIME_OK) return status;
+    if (alias_text.empty()) return PIME_INVALID;
+
+    std::vector<std::pair<std::string, std::string>> entries;
+    status = core->impl->store_scan(alias_text, prefix_text, limit, &entries);
+    if (status != PIME_OK) return status;
+    if (fn) {
+        for (const auto& entry : entries) {
+            fn(ud, entry.first.data(), static_cast<uint32_t>(entry.first.size()),
+               entry.second.data(), static_cast<uint32_t>(entry.second.size()));
+        }
+    }
+    return PIME_OK;
+}
+
+pime_status pime_core_store_set(pime_core* core, const char* alias,
+                                uint32_t alias_len, const char* key,
+                                uint32_t key_len, const char* value,
+                                uint32_t value_len) {
+    if (!core || !core->impl) return PIME_INVALID;
+    std::string alias_text;
+    std::string key_text;
+    std::string value_text;
+    pime_status status = hal::copy_text(alias, alias_len, &alias_text);
+    if (status != PIME_OK) return status;
+    status = hal::copy_text(key, key_len, &key_text);
+    if (status != PIME_OK) return status;
+    status = hal::copy_text(value, value_len, &value_text);
+    if (status != PIME_OK) return status;
+    if (alias_text.empty() || key_text.empty()) return PIME_INVALID;
+    return core->impl->store_set(alias_text, key_text, std::move(value_text));
+}
+
+pime_status pime_core_store_del(pime_core* core, const char* alias,
+                                uint32_t alias_len, const char* key,
+                                uint32_t key_len, int* deleted) {
+    if (!core || !core->impl || !deleted) return PIME_INVALID;
+    std::string alias_text;
+    std::string key_text;
+    pime_status status = hal::copy_text(alias, alias_len, &alias_text);
+    if (status != PIME_OK) return status;
+    status = hal::copy_text(key, key_len, &key_text);
+    if (status != PIME_OK) return status;
+    if (alias_text.empty() || key_text.empty()) return PIME_INVALID;
+    bool erased = false;
+    status = core->impl->store_del(alias_text, key_text, &erased);
+    *deleted = erased ? 1 : 0;
+    return status;
+}
+
+pime_status pime_core_store_flush(pime_core* core, const char* alias,
+                                  uint32_t alias_len) {
+    if (!core || !core->impl) return PIME_INVALID;
+    std::string alias_text;
+    pime_status status = hal::copy_text(alias, alias_len, &alias_text);
+    if (status != PIME_OK) return status;
+    if (alias_text.empty()) return PIME_INVALID;
+    return core->impl->store_flush(alias_text);
+}
+
+pime_status pime_core_store_flush_all(pime_core* core) {
+    if (!core || !core->impl) return PIME_INVALID;
+    return core->impl->store_flush_all();
 }
 
 }  // extern "C"

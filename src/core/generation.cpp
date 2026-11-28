@@ -439,7 +439,7 @@ pime_status Core::generation_build(const uint8_t* config, uint32_t len,
     status = resolve_chain(requests, built.get());
     if (status != PIME_OK) {
         for (const auto& item : built->chain)
-            permission_.undeclare(item.alias);
+            release_alias(built.get(), item.alias);
         return status;
     }
 
@@ -556,7 +556,7 @@ pime_status Core::generation_retire(uint64_t generation) {
         if (ml_) ml_->cancel_generation(item.alias, retired->id);
         for (auto& cache : contexts_)
             cache.second->on_generation_retire(item.alias, item.code_hash);
-        permission_.undeclare(item.alias);
+        release_alias(retired, item.alias);
     }
 
     std::vector<std::shared_ptr<phl::PluginThread>> threads;
@@ -580,6 +580,21 @@ pime_status Core::generation_retire(uint64_t generation) {
     }
     generations_.erase(it);
     return PIME_OK;
+}
+
+/* Declarations live in one alias-keyed map, so a new generation's aliases are
+ * overwritten by the same names when it is built. Retiring an older generation
+ * must therefore leave alone any alias another live generation still declares;
+ * otherwise switching chains silently revokes the new generation's
+ * capabilities (asset.read fails, translate plugins return NOT_FOUND). */
+void Core::release_alias(Generation* excluding, const std::string& alias) {
+    for (const auto& entry : generations_) {
+        if (entry.second.get() == excluding) continue;
+        for (const auto& item : entry.second->chain) {
+            if (item.alias == alias) return;
+        }
+    }
+    permission_.undeclare(alias);
 }
 
 pime_status Core::plugin_unload(const std::string& id,

@@ -1014,4 +1014,52 @@ pime_status Core::permission(const std::string& capability, bool granted) {
     return permission_.grant(capability, granted);
 }
 
+/* Host store access. The host is trusted; plugins still go through the
+ * capability gate. Resolve the chain item so quota and schema match. */
+static ChainItem* host_store_item(Generation* generation,
+                                  const std::string& alias) {
+    if (!generation) return nullptr;
+    for (auto& item : generation->chain) {
+        if (item.alias == alias) return &item;
+    }
+    return nullptr;
+}
+
+pime_status Core::store_scan(const std::string& alias,
+                             const std::string& prefix, uint32_t limit,
+                             std::vector<std::pair<std::string, std::string>>* out) {
+    if (!out || !store_) return PIME_INVALID;
+    ChainItem* item = host_store_item(active_gen(), alias);
+    if (!item) return PIME_NOT_FOUND;
+    return store_->scan(item->caps, prefix, limit, out);
+}
+
+pime_status Core::store_set(const std::string& alias, const std::string& key,
+                            std::string value) {
+    if (!store_) return PIME_INVALID;
+    ChainItem* item = host_store_item(active_gen(), alias);
+    if (!item) return PIME_NOT_FOUND;
+    return store_->set(item->caps, key, std::move(value));
+}
+
+pime_status Core::store_del(const std::string& alias, const std::string& key,
+                            bool* deleted) {
+    if (!store_) return PIME_INVALID;
+    ChainItem* item = host_store_item(active_gen(), alias);
+    if (!item) return PIME_NOT_FOUND;
+    return store_->del(item->caps, key, deleted);
+}
+
+pime_status Core::store_flush(const std::string& alias) {
+    if (!store_) return PIME_INVALID;
+    ChainItem* item = host_store_item(active_gen(), alias);
+    if (!item) return PIME_NOT_FOUND;
+    return store_->flush(item->caps);
+}
+
+pime_status Core::store_flush_all() {
+    if (!store_) return PIME_INVALID;
+    return store_->flush_all();
+}
+
 }  // namespace pime::core

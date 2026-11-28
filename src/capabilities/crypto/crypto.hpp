@@ -11,6 +11,8 @@ namespace pime::cap::crypto {
 
 bool available();
 bool have_openssl();
+/* True when aead_encrypt/aead_decrypt can work (OpenSSL or Windows CNG). */
+bool have_aead();
 
 pime_status digest(const std::string& alg, const uint8_t* data, size_t len,
                    std::vector<uint8_t>* out);

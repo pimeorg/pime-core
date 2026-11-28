@@ -74,6 +74,34 @@ PIME_API pime_status pime_core_permission(pime_core* core,
                                           const char* capability,
                                           uint32_t len, int granted);
 
+/* Host-side plugin store access (owner thread).
+ *
+ * The host is the trust root and may inspect or seed a plugin's private KV
+ * namespace directly: the desktop settings UI uses this to manage the user
+ * dictionary that pime-pinyin-rank reads. `alias` is the chain alias (the
+ * plugin id unless the chain overrides it). `limit` 0 scans everything.
+ * The callback receives pointers valid only for the duration of the call. */
+typedef void (*pime_store_entry_fn)(void* ud, const char* key, uint32_t key_len,
+                                    const char* value, uint32_t value_len);
+PIME_API pime_status pime_core_store_scan(pime_core* core,
+                                          const char* alias, uint32_t alias_len,
+                                          const char* prefix, uint32_t prefix_len,
+                                          uint32_t limit,
+                                          pime_store_entry_fn fn, void* ud);
+PIME_API pime_status pime_core_store_set(pime_core* core,
+                                         const char* alias, uint32_t alias_len,
+                                         const char* key, uint32_t key_len,
+                                         const char* value, uint32_t value_len);
+PIME_API pime_status pime_core_store_del(pime_core* core,
+                                         const char* alias, uint32_t alias_len,
+                                         const char* key, uint32_t key_len,
+                                         int* deleted);
+PIME_API pime_status pime_core_store_flush(pime_core* core,
+                                           const char* alias, uint32_t alias_len);
+/* Writes every dirty namespace. A long-running host should call this
+ * periodically; the store otherwise only reaches disk at shutdown. */
+PIME_API pime_status pime_core_store_flush_all(pime_core* core);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
