@@ -1,6 +1,8 @@
 #include "package.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 
 #include "capabilities/crypto/crypto.hpp"
 #include "platform/platform.hpp"
@@ -21,8 +23,100 @@ bool allowed_file(const std::string& path) {
     return false;
 }
 
-pime_status collect_files(const std::string& root, const std::string& relative,
-                          std::vector<codec::PackageFile>* files, int depth) {
+std::string trim_line(std::string_view line) {
+    return std::string(trim_view(line));
+}
+
+}  // namespace
+
+PackageManager::PackageManager(PackageConfig config) : config_(std::move(config)) {}
+
+bool PackageManager::hash_cache_enabled() const {
+    return !config_.cache_dir.empty() && !config_.strict_signature;
+}
+
+std::string PackageManager::hash_file(const std::string& path, uint64_t size,
+                                      uint64_t mtime) const {
+    const bool use_cache = hash_cache_enabled();
+    std::string key;
+    if (use_cache) {
+        load_hash_cache();
+        key = platform::path_absolute(path);
+        const auto it = hash_cache_.find(key);
+        if (it != hash_cache_.end() && it->second.size == size &&
+            it->second.mtime == mtime) {
+            return it->second.sha256;
+        }
+    }
+    std::vector<uint8_t> data;
+    if (platform::read_file(path, &data) != PIME_OK) return std::string();
+    std::string sha =
+        crypto_hash::hex(crypto_hash::sha256(data.data(), data.size()));
+    if (use_cache) {
+        hash_cache_[key] = HashEntry{size, mtime, sha};
+        hash_cache_dirty_ = true;
+    }
+    return sha;
+}
+
+void PackageManager::load_hash_cache() const {
+    if (hash_cache_loaded_ || !hash_cache_enabled()) return;
+    hash_cache_loaded_ = true;
+    std::string text;
+    if (platform::read_text_file(
+            platform::path_join(config_.cache_dir, "plugin-hash-cache.txt"),
+            &text) != PIME_OK) {
+        return;
+    }
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t end = text.find('\n', start);
+        if (end == std::string::npos) end = text.size();
+        const std::string_view line(text.data() + start, end - start);
+        start = end + 1;
+        const size_t t1 = line.find('\t');
+        const size_t t2 = t1 == std::string_view::npos ? t1 : line.find('\t', t1 + 1);
+        const size_t t3 = t2 == std::string_view::npos ? t2 : line.find('\t', t2 + 1);
+        if (t1 == std::string_view::npos || t2 == std::string_view::npos ||
+            t3 == std::string_view::npos) {
+            continue;
+        }
+        HashEntry entry;
+        entry.mtime = std::strtoull(std::string(line.substr(0, t1)).c_str(), nullptr, 10);
+        entry.size = std::strtoull(
+            std::string(line.substr(t1 + 1, t2 - t1 - 1)).c_str(), nullptr, 10);
+        entry.sha256 = std::string(line.substr(t2 + 1, t3 - t2 - 1));
+        const std::string path(line.substr(t3 + 1));
+        if (entry.sha256.size() == 64 && !path.empty()) {
+            hash_cache_[path] = std::move(entry);
+        }
+    }
+}
+
+void PackageManager::save_hash_cache() const {
+    if (!hash_cache_enabled() || !hash_cache_dirty_) return;
+    std::string out;
+    for (const auto& kv : hash_cache_) {
+        out += std::to_string(kv.second.mtime);
+        out += '\t';
+        out += std::to_string(kv.second.size);
+        out += '\t';
+        out += kv.second.sha256;
+        out += '\t';
+        out += kv.first;
+        out += '\n';
+    }
+    platform::create_directories(config_.cache_dir);
+    if (platform::write_file(
+            platform::path_join(config_.cache_dir, "plugin-hash-cache.txt"),
+            out.data(), out.size()) == PIME_OK) {
+        hash_cache_dirty_ = false;
+    }
+}
+
+pime_status PackageManager::collect_files(
+    const std::string& root, const std::string& relative,
+    std::vector<codec::PackageFile>* files, int depth) const {
     if (depth > 8) return PIME_INVALID;
     const std::string dir = relative.empty() ? root : platform::path_join(root, relative);
     std::vector<platform::DirEntry> entries;
@@ -38,25 +132,16 @@ pime_status collect_files(const std::string& root, const std::string& relative,
             continue;
         }
         if (!allowed_file(child)) return PIME_CORRUPT;
-        std::vector<uint8_t> data;
-        st = platform::read_file(platform::path_join(root, child), &data);
-        if (st != PIME_OK) return st;
         codec::PackageFile file;
         file.path = child;
-        file.size = data.size();
-        file.sha256 = crypto_hash::hex(crypto_hash::sha256(data.data(), data.size()));
+        file.size = entry.size;
+        file.sha256 = hash_file(platform::path_join(root, child), entry.size,
+                                entry.mtime);
+        if (file.sha256.size() != 64) return PIME_IO;
         files->push_back(std::move(file));
     }
     return PIME_OK;
 }
-
-std::string trim_line(std::string_view line) {
-    return std::string(trim_view(line));
-}
-
-}  // namespace
-
-PackageManager::PackageManager(PackageConfig config) : config_(std::move(config)) {}
 
 std::string PackageManager::install_path(const std::string& id,
                                          const std::string& version) const {
@@ -113,6 +198,7 @@ pime_status PackageManager::scan(const std::string& dir, codec::Package* out) co
     }
     package.code_hash = codec::compute_code_hash(package);
     package.valid = true;
+    save_hash_cache();
     *out = std::move(package);
     return PIME_OK;
 }
@@ -207,10 +293,22 @@ pime_status PackageManager::install(const std::string& source_dir,
     if (st != PIME_OK) return st;
 
     const std::string target = install_path(package.manifest.id, package.manifest.version);
+    // A code hash recorded beside the installed directory lets a warm start
+    // skip re-hashing the installed copy (the source was just scanned), which
+    // is what made every engine start read the whole dictionary again.
+    const std::string sidecar = target + ".codehash";
     if (platform::is_directory(target)) {
+        std::string recorded;
+        if (platform::read_text_file(sidecar, &recorded) == PIME_OK &&
+            trim_line(recorded) == package.code_hash) {
+            *out = std::move(package);
+            return PIME_OK;
+        }
         codec::Package existing;
         if (scan(target, &existing) == PIME_OK) {
             if (existing.code_hash == package.code_hash) {
+                platform::write_file(sidecar, package.code_hash.data(),
+                                     package.code_hash.size());
                 *out = std::move(package);
                 return PIME_OK;
             }
@@ -246,6 +344,8 @@ pime_status PackageManager::install(const std::string& source_dir,
         platform::remove_tree(tmp);
         return st;
     }
+    platform::write_file(sidecar, package.code_hash.data(),
+                         package.code_hash.size());
     *out = std::move(package);
     return PIME_OK;
 }
@@ -254,6 +354,7 @@ pime_status PackageManager::uninstall(const std::string& id,
                                       const std::string& version) const {
     const std::string path = install_path(id, version);
     if (!platform::is_directory(path)) return PIME_NOT_FOUND;
+    platform::remove_file(path + ".codehash");
     return platform::remove_tree(path);
 }
 

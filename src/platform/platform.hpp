@@ -30,6 +30,10 @@ struct DirEntry {
     std::string name;
     bool is_dir = false;
     uint64_t size = 0;
+    /* Last-write time as a filesystem-native tick count. Only used as a
+     * change detector (e.g. package hash cache keys), never compared across
+     * machines. */
+    uint64_t mtime = 0;
 };
 
 bool path_exists(const std::string& path);

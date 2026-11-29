@@ -142,6 +142,7 @@ pime_status Core::initialize() {
     host::PackageConfig package_config;
     package_config.plugin_dir = options_.plugin_dir;
     package_config.trust_store = options_.trust_store;
+    package_config.cache_dir = options_.data_dir;
     package_config.strict_signature =
         (options_.flags & PIME_FLAG_STRICT_SIGNATURE) != 0;
     package_config.allow_insecure =

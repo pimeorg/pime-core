@@ -169,7 +169,12 @@ pime_status list_directory(const std::string& path, std::vector<DirEntry>* out) 
         DirEntry de;
         de.name = entry.path().filename().string();
         de.is_dir = entry.is_directory(ec);
-        if (!de.is_dir) de.size = entry.is_regular_file(ec) ? entry.file_size(ec) : 0;
+        if (!de.is_dir) {
+            de.size = entry.is_regular_file(ec) ? entry.file_size(ec) : 0;
+            ec.clear();
+            de.mtime = static_cast<uint64_t>(
+                entry.last_write_time(ec).time_since_epoch().count());
+        }
         out->push_back(std::move(de));
     }
     return PIME_OK;
