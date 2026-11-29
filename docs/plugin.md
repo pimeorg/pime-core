@@ -61,7 +61,7 @@ output = { state_out, workspace_delta[], handled, commands[] }
 - Lua：`pime.buffer` userdata 由 core 池化分配，同样按最大帧长取槽。
 - 句柄是索引 + 代际；重复释放、跨代使用、长度越界一律拒绝。
 - PCM / Opus / 网络接口优先接收 buffer 句柄，避免复制。
-- 资产大文件用 `asset.open/read` 分段读取；native/Lua 可 `map` 零拷贝，WASM 读入 scratch。
+- 资产大文件用 `asset.open/read` 分段读取；`map` 零拷贝——native/Lua 返回 host 指针，WASM 把文件直接读入 guest 线性内存并返回 guest 地址（必须有 `asset.read` 能力，整块读取，受 `memory_mb` 堆容量约束）。
 - workspace 值也用 buffer 句柄；跨插件键只读，写入自动加自身前缀。
 - 跨代句柄立即失效；插件不得跨 generation 缓存 buffer。
 
@@ -309,7 +309,7 @@ pime.store.flush()
 local a = pime.asset.open("dict.bin")
 local n = pime.asset.size(a)
 local chunk = pime.asset.read(a, offset, len)
-local view = pime.asset.map(a, offset, len)   -- native/Lua 零拷贝
+local view = pime.asset.map(a, offset, len)   -- 零拷贝；WASM 返回 guest 地址
 pime.asset.close(a)
 
 -- 配置

@@ -192,6 +192,19 @@ pime_status Core::check(const host::HostCallContext& context,
                                                           : PIME_DENIED;
 }
 
+pime_status Core::asset_size(uint64_t handle, uint32_t* size) {
+    if (!size) return PIME_INVALID;
+    uint64_t bytes = 0;
+    pime_status st = assets_.size(handle, &bytes);
+    if (st == PIME_OK) *size = static_cast<uint32_t>(bytes);
+    return st;
+}
+
+pime_status Core::asset_stream(uint64_t handle, void* dst, uint32_t cap,
+                               uint32_t* out_len) {
+    return assets_.stream(handle, dst, cap, out_len);
+}
+
 pime_status Core::invoke(const host::HostCallContext& context,
                          host::HostKind kind, uint8_t op, const uint8_t* in,
                          uint32_t in_len, std::vector<uint8_t>* out) {
@@ -390,6 +403,11 @@ pime_status Core::invoke(const host::HostCallContext& context,
                 if (status != PIME_OK) return reply(status, Value::null());
                 Value result = make_map();
                 result.set("size", Value::uint_v(size));
+                /* Native/Lua runtimes receive the in-process address directly;
+                 * the WASM runtime intercepts this op and returns a guest
+                 * offset instead (see WasmInstance::map_asset). */
+                result.set("ptr", Value::uint_v(
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr))));
                 return reply(PIME_OK, std::move(result));
             }
             if (asset_op == host::AssetOp::Close) {

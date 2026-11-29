@@ -43,9 +43,8 @@ pime_status AssetService::open(const std::string& root, const std::string& path,
     const std::string full = platform::path_join(root, path);
     if (!platform::path_exists(full)) return PIME_NOT_FOUND;
     auto asset = std::make_shared<Asset>();
-    asset->path = path;
-    pime_status st = platform::read_file(full, &asset->data);
-    if (st != PIME_OK) return st;
+    asset->path = full;
+    asset->size = platform::file_size(full);
     *handle = assets_.insert(asset);
     return *handle ? PIME_OK : PIME_NO_MEMORY;
 }
@@ -54,7 +53,7 @@ pime_status AssetService::size(uint64_t handle, uint64_t* size) const {
     if (!size) return PIME_INVALID;
     auto asset = assets_.get(handle, nullptr);
     if (!asset) return PIME_STALE;
-    *size = asset->data.size();
+    *size = asset->size;
     return PIME_OK;
 }
 
@@ -64,15 +63,20 @@ pime_status AssetService::read(uint64_t handle, uint32_t offset, uint32_t len,
     if (!out_len) return PIME_INVALID;
     auto asset = assets_.get(handle, nullptr);
     if (!asset) return PIME_STALE;
-    if (offset > asset->data.size()) return PIME_INVALID;
+    if (offset > asset->size) return PIME_INVALID;
     /* `len` is the caller's chunk size, not "everything up to EOF": large
      * dictionaries are read in pieces because one host reply is capped. */
-    const uint64_t remaining = asset->data.size() - offset;
+    const uint64_t remaining = asset->size - offset;
     const uint32_t take =
         remaining < len ? static_cast<uint32_t>(remaining) : len;
     *out_len = take;
     if (take > cap) return PIME_BUFFER_TOO_SMALL;
     if (take && !out) return PIME_INVALID;
+    if (!asset->loaded) {
+        pime_status st = platform::read_file(asset->path, &asset->data);
+        if (st != PIME_OK) return st;
+        asset->loaded = true;
+    }
     if (take) std::memcpy(out, asset->data.data() + offset, take);
     return PIME_OK;
 }
@@ -82,9 +86,26 @@ pime_status AssetService::map(uint64_t handle, const void** ptr,
     if (!ptr || !size) return PIME_INVALID;
     auto asset = assets_.get(handle, nullptr);
     if (!asset) return PIME_STALE;
+    if (!asset->loaded) {
+        pime_status st = platform::read_file(asset->path, &asset->data);
+        if (st != PIME_OK) return st;
+        asset->loaded = true;
+    }
     *ptr = asset->data.data();
     *size = static_cast<uint32_t>(asset->data.size());
     return PIME_OK;
+}
+
+pime_status AssetService::stream(uint64_t handle, void* dst, uint32_t cap,
+                                 uint32_t* out_len) const {
+    if (!out_len) return PIME_INVALID;
+    auto asset = assets_.get(handle, nullptr);
+    if (!asset) return PIME_STALE;
+    *out_len = static_cast<uint32_t>(asset->size);
+    if (asset->size > cap) return PIME_BUFFER_TOO_SMALL;
+    if (asset->size == 0) return PIME_OK;
+    if (!dst) return PIME_INVALID;
+    return platform::read_file_range(asset->path, 0, asset->size, dst);
 }
 
 pime_status AssetService::close(uint64_t handle) { return assets_.erase(handle); }

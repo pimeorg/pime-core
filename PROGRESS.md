@@ -111,3 +111,15 @@ Lua 适配层第一次在真实运行时上跑通，并按「ASR 官方插件」
 - **运行时配置**：`ConfigSnapshot::for_plugin` 的 settings 是平铺的，只有 init 的
   `pime_config` 才嵌套在 `settings` 下；`sdk/lua/pime.lua` 已写明这一点，并补齐
   `net` 二进制帧、`audio.capture_*`、`compress`、`json`、线程与 emit 的语义。
+
+## 资产零拷贝 map（WASM）
+
+- `asset.map` 在 WASM 运行时不再退化成分块读取：core 用
+  `wasm_runtime_module_malloc` 在 guest 线性内存里分配整块区域，经
+  `wasm_runtime_addr_app_to_native` 拿到 host 指针后用 `read_file_range`
+  直接把文件读进去，响应里返回 guest 地址（`ptr`）。插件把它当只读指针。
+- native/Lua 的 `map` 仍返回 host 指针（`ptr` = 进程地址）。
+- `Asset` 改为懒加载：`open` 只记路径与 `file_size`，`map` 时才读盘，host 不再
+  常驻整份文件拷贝；新增 `AssetService::stream` + `platform::read_file_range`。
+- WASM 实例线性内存堆按 manifest `limits.memory_mb` 分配（下限 8 MB）；此前固定
+  8 MB，WAMR 不会为 `module_malloc` 自动扩容，大资产会失败。

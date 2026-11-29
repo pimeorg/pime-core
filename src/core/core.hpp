@@ -199,6 +199,9 @@ public:
     pime_status emit(uint64_t session_id, const std::string& alias,
                      uint64_t generation, const uint8_t* data,
                      uint32_t len) override;
+    pime_status asset_size(uint64_t handle, uint32_t* size) override;
+    pime_status asset_stream(uint64_t handle, void* dst, uint32_t cap,
+                             uint32_t* out_len) override;
 
     void pump();
 

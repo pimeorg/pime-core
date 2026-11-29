@@ -119,6 +119,21 @@ pime_status read_file(const std::string& path, std::vector<uint8_t>* out) {
     return PIME_OK;
 }
 
+pime_status read_file_range(const std::string& path, uint64_t offset,
+                            uint64_t len, void* dst) {
+    if (!dst && len > 0) return PIME_INVALID;
+    std::ifstream in(fs::path(path), std::ios::binary);
+    if (!in) return PIME_NOT_FOUND;
+    in.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    if (!in) return PIME_IO;
+    if (len > 0) {
+        in.read(reinterpret_cast<char*>(dst),
+                static_cast<std::streamsize>(len));
+        if (!in) return PIME_IO;
+    }
+    return PIME_OK;
+}
+
 pime_status read_text_file(const std::string& path, std::string* out) {
     if (!out) return PIME_INVALID;
     std::vector<uint8_t> data;

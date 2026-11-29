@@ -138,6 +138,23 @@ public:
     virtual pime_status emit(uint64_t session_id, const std::string& alias,
                              uint64_t generation, const uint8_t* data,
                              uint32_t len) = 0;
+
+    /* Zero-copy asset access for runtimes that can hand the guest linear
+     * memory (e.g. WASM): size/stream let the runtime load an asset straight
+     * into guest memory and return a pointer, with no host-side copy buffer. */
+    virtual pime_status asset_size(uint64_t handle, uint32_t* size) {
+        (void)handle;
+        (void)size;
+        return PIME_UNSUPPORTED;
+    }
+    virtual pime_status asset_stream(uint64_t handle, void* dst, uint32_t cap,
+                                     uint32_t* out_len) {
+        (void)handle;
+        (void)dst;
+        (void)cap;
+        (void)out_len;
+        return PIME_UNSUPPORTED;
+    }
 };
 
 }  // namespace pime::host

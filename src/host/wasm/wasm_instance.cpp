@@ -43,13 +43,14 @@ class WasmInstance : public PluginInstance {
 public:
     WasmInstance(std::string dir, const cap::PluginCapContext* caps,
                  HostBridge* bridge, std::string alias, uint64_t generation,
-                 uint32_t max_frame)
+                 uint32_t max_frame, uint32_t memory_mb)
         : dir_(std::move(dir)),
           caps_(caps),
           bridge_(bridge),
           alias_(std::move(alias)),
           generation_(generation),
-          max_frame_(max_frame ? max_frame : kMinimumOut) {}
+          max_frame_(max_frame ? max_frame : kMinimumOut),
+          heap_bytes_(heap_size(memory_mb)) {}
 
     ~WasmInstance() override { shutdown(); }
 
@@ -72,7 +73,7 @@ public:
         if (!module_) return PIME_CORRUPT;
 
         instance_ = wasm_runtime_instantiate(module_, 64 * 1024,
-                                             8 * 1024 * 1024, error,
+                                             heap_bytes_, error,
                                              sizeof(error));
         if (!instance_) {
             wasm_runtime_unload(module_);
@@ -217,6 +218,73 @@ public:
         return bridge_->emit(session_id, alias_, generation_, data, len);
     }
 
+    /* Asset map: put the asset bytes in guest linear memory exactly once and
+     * hand the guest the offset as a pointer. No separate host buffer, no
+     * per-chunk CBOR copies; the plugin reads the data in place. */
+    pime_status map_asset(const uint8_t* in, uint32_t in_len, uint8_t* out,
+                          uint32_t cap, uint32_t* out_len) {
+        auto fail = [&](pime_status code) -> pime_status {
+            Value response = Value::map_v();
+            response.set("status", Value::uint_v(static_cast<uint64_t>(code)));
+            Value error = Value::map_v();
+            error.set("code", Value::uint_v(static_cast<uint64_t>(code)));
+            error.set("message", Value::text_v("asset map failed"));
+            response.set("error", std::move(error));
+            std::vector<uint8_t> reply;
+            codec::encode(response, &reply);
+            return copy_envelope(reply, out, cap, out_len, code);
+        };
+        if (!instance_) return PIME_CLOSED;
+        Value request = Value::map_v();
+        if (in_len) {
+            if (!in) return PIME_INVALID;
+            if (codec::decode(in, in_len, &request) != PIME_OK ||
+                !request.is_map())
+                return PIME_INVALID;
+        }
+        const Value* hv = request.find("handle");
+        if (!hv) hv = request.find("h");
+        const uint64_t handle = (hv && hv->is_number()) ? hv->as_uint() : 0;
+        /* Permission + size: the Size op runs the same capability check and
+         * does not read the payload. */
+        std::vector<uint8_t> meta;
+        pime_status st =
+            invoke_raw(HostKind::Asset, static_cast<uint8_t>(AssetOp::Size),
+                       in, in_len, &meta);
+        if (st != PIME_OK) return copy_envelope(meta, out, cap, out_len, st);
+        uint64_t asize = 0;
+        Value envelope;
+        if (codec::decode(meta.data(), meta.size(), &envelope) == PIME_OK) {
+            const Value* result = envelope.find("result");
+            const Value* size = result ? result->find("size") : nullptr;
+            if (size && size->is_number()) asize = size->as_uint();
+        }
+        if (handle == 0 || asize == 0 || asize > 0xFFFFFFFFull)
+            return fail(PIME_INVALID);
+        void* native = nullptr;
+        const uint64_t off = wasm_runtime_module_malloc(
+            instance_, static_cast<uint64_t>(asize), &native);
+        if (!off || !native) return fail(PIME_NO_MEMORY);
+        uint32_t got = 0;
+        st = bridge_->asset_stream(handle, native, static_cast<uint32_t>(asize),
+                                   &got);
+        if (st != PIME_OK || got != asize) {
+            wasm_runtime_module_free(instance_, off);
+            return fail(st != PIME_OK ? st : PIME_IO);
+        }
+        Value response = Value::map_v();
+        response.set("status", Value::uint_v(0));
+        Value result = Value::map_v();
+        result.set("ptr",
+                   Value::uint_v(static_cast<uint64_t>(
+                       static_cast<uint32_t>(off))));
+        result.set("size", Value::uint_v(asize));
+        response.set("result", std::move(result));
+        std::vector<uint8_t> reply;
+        codec::encode(response, &reply);
+        return copy_envelope(reply, out, cap, out_len, PIME_OK);
+    }
+
     static WasmInstance* from(wasm_exec_env_t env) { return own(env); }
 
 private:
@@ -277,6 +345,16 @@ private:
         return PIME_OK;
     }
 
+    /* Heap never smaller than the historical 8 MB floor; honour the manifest
+     * budget so a plugin can map a large asset into its own linear memory. */
+    static uint32_t heap_size(uint32_t memory_mb) {
+        const uint32_t floor = 8u * 1024u * 1024u;
+        if (memory_mb == 0) return floor;
+        const uint64_t want =
+            static_cast<uint64_t>(memory_mb) * 1024u * 1024u;
+        return want > floor ? static_cast<uint32_t>(want) : floor;
+    }
+
     uint64_t alloc_module(uint32_t size) {
         if (!instance_) return 0;
         void* native = nullptr;
@@ -325,6 +403,7 @@ private:
     std::string alias_;
     uint64_t generation_ = 0;
     uint32_t max_frame_ = 0;
+    uint32_t heap_bytes_ = 8u * 1024u * 1024u;
 
     wasm_module_t module_ = nullptr;
     wasm_module_inst_t instance_ = nullptr;
@@ -829,6 +908,9 @@ uint32_t h_store(wasm_exec_env_t env, const uint8_t* op, const uint8_t* in,
 uint32_t h_asset(wasm_exec_env_t env, const uint8_t* op, const uint8_t* in,
                  uint32_t in_len, uint8_t* out, uint32_t cap,
                  uint32_t* out_len) {
+    WasmInstance* self = own(env);
+    if (self && op && *op == static_cast<uint8_t>(AssetOp::Map))
+        return self->map_asset(in, in_len, out, cap, out_len);
     return forward_op(env, HostKind::Asset, op, in, in_len, out, cap, out_len);
 }
 uint32_t h_config(wasm_exec_env_t env, const uint8_t* op, const uint8_t* in,
@@ -908,7 +990,7 @@ pime_status create_wasm_instance(const codec::Manifest& manifest,
     if (!out || !caps || !bridge) return PIME_INVALID;
     *out = std::make_unique<WasmInstance>(
         package_dir, caps, bridge, alias, generation,
-        manifest.limits.max_frame_bytes);
+        manifest.limits.max_frame_bytes, manifest.limits.memory_mb);
     return PIME_OK;
 }
 

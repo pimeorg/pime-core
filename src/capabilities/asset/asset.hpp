@@ -13,8 +13,10 @@
 namespace pime::cap {
 
 struct Asset {
-    std::string path;
-    std::vector<uint8_t> data;
+    std::string path;      /* absolute path on disk */
+    uint64_t size = 0;     /* known at open; read straight from disk until loaded */
+    std::vector<uint8_t> data; /* materialized lazily by read()/map() */
+    bool loaded = false;
 };
 
 /* Read-only assets under the plugin package's assets/ directory. */
@@ -27,6 +29,10 @@ public:
     pime_status read(uint64_t handle, uint32_t offset, uint32_t len, void* out,
                      uint32_t cap, uint32_t* out_len) const;
     pime_status map(uint64_t handle, const void** ptr, uint32_t* size) const;
+    /* Reads the whole asset straight into `dst` (e.g. guest linear memory),
+     * with no intermediate host buffer. Caller must pass cap >= size. */
+    pime_status stream(uint64_t handle, void* dst, uint32_t cap,
+                       uint32_t* out_len) const;
     pime_status close(uint64_t handle);
 
 private:

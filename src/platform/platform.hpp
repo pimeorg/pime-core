@@ -35,6 +35,9 @@ struct DirEntry {
 bool path_exists(const std::string& path);
 bool is_directory(const std::string& path);
 pime_status read_file(const std::string& path, std::vector<uint8_t>* out);
+/* Reads `len` bytes at `offset` straight into `dst` (no intermediate buffer). */
+pime_status read_file_range(const std::string& path, uint64_t offset,
+                            uint64_t len, void* dst);
 pime_status read_text_file(const std::string& path, std::string* out);
 pime_status write_file(const std::string& path, const void* data, size_t len,
                        bool append = false);
