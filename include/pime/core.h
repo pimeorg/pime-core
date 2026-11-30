@@ -44,12 +44,30 @@ PIME_API pime_status pime_core_candidate(pime_session* session,
 PIME_API pime_status pime_core_surrounding(pime_session* session,
                                            const pime_text* before,
                                            const pime_text* after);
+/* Updates the surrounding text carried by frame.context without dispatching
+ * an event. Hosts that read the caret context per key use this so a chain run
+ * does not cost a prediction pass. */
+PIME_API pime_status pime_core_surrounding_hint(pime_session* session,
+                                                const pime_text* before,
+                                                const pime_text* after);
 PIME_API pime_status pime_core_context(pime_session* session,
                                        const pime_context* context);
 /* Updates the per-key candidate budget carried by frame.context without
  * dispatching an event. 0 restores the plugin's configured maximum. */
 PIME_API pime_status pime_core_candidate_budget(pime_session* session,
                                                 uint32_t budget);
+/* Effective setting of the active generation, after manifest defaults and
+ * chain overrides. found=0 when the alias or key is unknown. The text variant
+ * uses the two-call pattern. */
+PIME_API pime_status pime_core_setting_uint(pime_core* core, const char* alias,
+                                            uint32_t alias_len, const char* key,
+                                            uint32_t key_len, uint64_t* out,
+                                            int* found);
+PIME_API pime_status pime_core_setting_text(pime_core* core, const char* alias,
+                                            uint32_t alias_len, const char* key,
+                                            uint32_t key_len, char* out,
+                                            uint32_t cap, uint32_t* out_len,
+                                            int* found);
 PIME_API pime_status pime_core_focus(pime_session* session, int focused);
 PIME_API pime_status pime_core_secure(pime_session* session, int secure);
 PIME_API pime_status pime_core_reset(pime_session* session);

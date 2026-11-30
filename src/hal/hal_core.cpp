@@ -2,6 +2,7 @@
 
 #include <pime/version.h>
 
+#include <cstring>
 #include <new>
 #include <utility>
 
@@ -170,6 +171,69 @@ pime_status pime_core_permission(pime_core* core, const char* capability,
     if (status != PIME_OK) return status;
     if (name.empty()) return PIME_INVALID;
     return core->impl->permission(name, granted != 0);
+}
+
+pime_status pime_core_setting_uint(pime_core* core, const char* alias,
+                                   uint32_t alias_len, const char* key,
+                                   uint32_t key_len, uint64_t* out,
+                                   int* found) {
+    if (!core || !core->impl || !out || !found) return PIME_INVALID;
+    std::string alias_text;
+    std::string key_text;
+    pime_status status = hal::copy_text(alias, alias_len, &alias_text);
+    if (status != PIME_OK) return status;
+    status = hal::copy_text(key, key_len, &key_text);
+    if (status != PIME_OK) return status;
+    if (alias_text.empty() || key_text.empty()) return PIME_INVALID;
+
+    codec::Value value;
+    status = core->impl->setting(alias_text, key_text, &value);
+    if (status == PIME_NOT_FOUND) {
+        *found = 0;
+        return PIME_OK;
+    }
+    if (status != PIME_OK) return status;
+    if (!value.is_number()) {
+        *found = 0;
+        return PIME_OK;
+    }
+    *out = value.as_uint();
+    *found = 1;
+    return PIME_OK;
+}
+
+pime_status pime_core_setting_text(pime_core* core, const char* alias,
+                                   uint32_t alias_len, const char* key,
+                                   uint32_t key_len, char* out, uint32_t cap,
+                                   uint32_t* out_len, int* found) {
+    if (!core || !core->impl || !out_len || !found) return PIME_INVALID;
+    std::string alias_text;
+    std::string key_text;
+    pime_status status = hal::copy_text(alias, alias_len, &alias_text);
+    if (status != PIME_OK) return status;
+    status = hal::copy_text(key, key_len, &key_text);
+    if (status != PIME_OK) return status;
+    if (alias_text.empty() || key_text.empty()) return PIME_INVALID;
+
+    codec::Value value;
+    status = core->impl->setting(alias_text, key_text, &value);
+    if (status == PIME_NOT_FOUND) {
+        *found = 0;
+        return PIME_OK;
+    }
+    if (status != PIME_OK) return status;
+    if (!value.is_text()) {
+        *found = 0;
+        return PIME_OK;
+    }
+    *found = 1;
+    *out_len = static_cast<uint32_t>(value.text.size());
+    if (value.text.size() > cap) return PIME_BUFFER_TOO_SMALL;
+    if (!value.text.empty()) {
+        if (!out) return PIME_INVALID;
+        std::memcpy(out, value.text.data(), value.text.size());
+    }
+    return PIME_OK;
 }
 
 pime_status pime_core_store_scan(pime_core* core, const char* alias,

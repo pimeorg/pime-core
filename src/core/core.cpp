@@ -759,6 +759,7 @@ pime_status Core::key(Session* session, const pime_key_event& event,
     if (event.text && event.text_len)
         value.set("text", Value::text_v(
                               std::string_view(event.text, event.text_len)));
+    if (event.flags & PIME_KEY_LITERAL) value.set("literal", Value::boolean_v(true));
 
     std::vector<Value> commands;
     return run_event(session, value, handled, &commands);
@@ -826,8 +827,33 @@ pime_status Core::surrounding(Session* session, const pime_text& before,
               Value::text_v(after.text
                                 ? std::string_view(after.text, after.text_len)
                                 : std::string_view()));
+    session->surrounding_before = value.find("before")->text;
+    session->surrounding_after = value.find("after")->text;
+    if (session->context.is_map()) {
+        session->context.set("surrounding_before",
+                             Value::text_v(session->surrounding_before));
+        session->context.set("surrounding_after",
+                             Value::text_v(session->surrounding_after));
+    }
     std::vector<Value> commands;
     return run_event(session, value, nullptr, &commands);
+}
+
+pime_status Core::surrounding_hint(Session* session, const pime_text& before,
+                                   const pime_text& after) {
+    if (!session) return PIME_INVALID;
+    if (session->secure) return PIME_OK;
+    session->surrounding_before.assign(before.text ? before.text : "",
+                                       before.text_len);
+    session->surrounding_after.assign(after.text ? after.text : "",
+                                      after.text_len);
+    if (session->context.is_map()) {
+        session->context.set("surrounding_before",
+                             Value::text_v(session->surrounding_before));
+        session->context.set("surrounding_after",
+                             Value::text_v(session->surrounding_after));
+    }
+    return PIME_OK;
 }
 
 pime_status Core::context(Session* session, const pime_context& context) {
@@ -856,6 +882,13 @@ pime_status Core::context(Session* session, const pime_context& context) {
         value.set("app_id", text_value(session->app_id));
     if (session->candidate_budget > 0)
         value.set("max_candidates", Value::uint_v(session->candidate_budget));
+    if (!session->surrounding_before.empty() ||
+        !session->surrounding_after.empty()) {
+        value.set("surrounding_before",
+                  Value::text_v(session->surrounding_before));
+        value.set("surrounding_after",
+                  Value::text_v(session->surrounding_after));
+    }
 
     session->context = value;
     std::vector<Value> commands;
@@ -1024,6 +1057,15 @@ static ChainItem* host_store_item(Generation* generation,
         if (item.alias == alias) return &item;
     }
     return nullptr;
+}
+
+pime_status Core::setting(const std::string& alias, const std::string& key,
+                          codec::Value* out) {
+    if (!out) return PIME_INVALID;
+    Generation* generation = active_gen();
+    if (!generation) return PIME_NOT_FOUND;
+    if (!generation->config.get(alias, key, out)) return PIME_NOT_FOUND;
+    return PIME_OK;
 }
 
 pime_status Core::store_scan(const std::string& alias,

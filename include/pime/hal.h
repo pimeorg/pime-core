@@ -32,6 +32,13 @@ typedef enum {
 #define PIME_KEY_UP 1u
 #define PIME_KEY_REPEAT 2u
 
+/* key flags (pime_key_event.flags) */
+/* The host routed this key as raw input, not as a punctuation mark: plugins
+ * that rewrite marks must leave the character alone (e.g. an apostrophe used
+ * as a pinyin syllable separator). Hosts that never set it keep the default
+ * "may be punctuation" behaviour. */
+#define PIME_KEY_LITERAL 1u
+
 /* touch phases */
 #define PIME_TOUCH_DOWN 0u
 #define PIME_TOUCH_MOVE 1u
@@ -163,6 +170,7 @@ typedef struct {
     uint32_t action;
     const char* text; uint32_t text_len;
     uint64_t time_ms;
+    uint32_t flags; /* PIME_KEY_* */
 } pime_key_event;
 
 typedef struct {

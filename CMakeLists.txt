@@ -77,6 +77,7 @@ set(PIME_SOURCES
     src/core/host_bridge.cpp
 
     src/hal/hal_core.cpp
+    src/hal/hal_manifest.cpp
     src/hal/hal_plugin.cpp
     src/hal/hal_session.cpp
 )

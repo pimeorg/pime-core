@@ -44,12 +44,23 @@ struct SignatureInfo {
 
 struct SettingSpec {
     std::string key;
-    std::string type; /* bool / int / enum / string */
+    std::string type; /* bool / int / enum / string / secret */
     Value default_value;
     bool has_default = false;
     int64_t min_value = 0;
     int64_t max_value = 0;
+    bool has_min = false;
+    bool has_max = false;
     std::vector<std::string> values;
+
+    /* Presentation metadata for host UIs. "scope" is "general" for a setting
+     * that belongs on the product's main settings page, "advanced" (default)
+     * for the plugin's own page. */
+    std::string label;
+    std::string description;
+    std::string scope = "advanced";
+    int64_t order = 1000;
+    std::vector<std::string> value_labels; /* parallel to values */
 };
 
 struct TensorSpec {

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <set>
 
 #include "util/string_util.hpp"
 #include "yaml.hpp"
@@ -87,9 +88,20 @@ void parse_settings(const Value* v, std::vector<SettingSpec>* out) {
             spec.default_value = *def;
             spec.has_default = true;
         }
-        if (const Value* minv = item.find("min")) spec.min_value = minv->as_int();
-        if (const Value* maxv = item.find("max")) spec.max_value = maxv->as_int();
+        if (const Value* minv = item.find("min")) {
+            spec.min_value = minv->as_int();
+            spec.has_min = true;
+        }
+        if (const Value* maxv = item.find("max")) {
+            spec.max_value = maxv->as_int();
+            spec.has_max = true;
+        }
         spec.values = string_list(item.find("values"));
+        spec.label = text_or(item.find("label"));
+        spec.description = text_or(item.find("description"));
+        spec.scope = text_or(item.find("scope"), "advanced");
+        spec.order = static_cast<int64_t>(uint_or(item.find("order"), 1000));
+        spec.value_labels = string_list(item.find("value_labels"));
         if (!spec.key.empty()) out->push_back(std::move(spec));
     }
 }
@@ -225,6 +237,48 @@ pime_status validate_manifest(const Manifest& m, const SemVer& core_version) {
     for (const auto& model : m.models) {
         if (model.id.empty() || !is_safe_relative_path(model.path)) return PIME_INVALID;
         if (model.hash.empty()) return PIME_INVALID;
+    }
+    std::set<std::string> setting_keys;
+    for (const auto& spec : m.settings) {
+        if (!setting_keys.insert(spec.key).second) return PIME_INVALID;
+        static const char* const kTypes[] = {"bool",  "int",    "enum",
+                                             "string", "secret"};
+        bool known_type = false;
+        for (const char* type : kTypes) {
+            if (spec.type == type) {
+                known_type = true;
+                break;
+            }
+        }
+        if (!known_type) return PIME_INVALID;
+        if (spec.scope != "general" && spec.scope != "advanced")
+            return PIME_INVALID;
+        if (spec.order < 0) return PIME_INVALID;
+        if (spec.has_min && spec.has_max && spec.min_value > spec.max_value)
+            return PIME_INVALID;
+        if (spec.type == "enum") {
+            if (spec.values.empty()) return PIME_INVALID;
+            if (!spec.value_labels.empty() &&
+                spec.value_labels.size() != spec.values.size())
+                return PIME_INVALID;
+            if (spec.has_default) {
+                if (spec.default_value.type != Type::Text) return PIME_INVALID;
+                if (std::find(spec.values.begin(), spec.values.end(),
+                              spec.default_value.text) == spec.values.end())
+                    return PIME_INVALID;
+            }
+        } else if (!spec.value_labels.empty()) {
+            return PIME_INVALID;
+        }
+        if (spec.has_default) {
+            if (spec.type == "bool" && spec.default_value.type != Type::Bool)
+                return PIME_INVALID;
+            if (spec.type == "int" && !spec.default_value.is_number())
+                return PIME_INVALID;
+            if ((spec.type == "string" || spec.type == "secret") &&
+                spec.default_value.type != Type::Text)
+                return PIME_INVALID;
+        }
     }
     return PIME_OK;
 }

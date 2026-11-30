@@ -73,6 +73,10 @@ struct Session {
     /* Per-key candidate budget handed to translate plugins through
      * frame.context; 0 means the plugin's own configured maximum. */
     uint32_t candidate_budget = 0;
+    /* Latest caret context reported by the host; mirrored into frame.context
+     * so a key event can decide without a separate surrounding pass. */
+    std::string surrounding_before;
+    std::string surrounding_after;
     bool focused = true;
     bool secure = false;
     std::map<std::string, codec::Value> state;
@@ -146,6 +150,8 @@ public:
     pime_status candidate(Session* session, const pime_candidate_event& event);
     pime_status surrounding(Session* session, const pime_text& before,
                             const pime_text& after);
+    pime_status surrounding_hint(Session* session, const pime_text& before,
+                                 const pime_text& after);
     pime_status context(Session* session, const pime_context& context);
     /* Updates the per-key candidate budget without dispatching a context
      * event: opening the candidate table asks for the full list, folding it
@@ -177,6 +183,11 @@ public:
                           bool* deleted);
     pime_status store_flush(const std::string& alias);
     pime_status store_flush_all();
+
+    /* Effective setting of the active generation (manifest default plus chain
+     * override). PIME_NOT_FOUND when the alias or key is unknown. */
+    pime_status setting(const std::string& alias, const std::string& key,
+                        codec::Value* out);
 
     pime_status plugin_load(const std::string& package_dir);
     pime_status plugin_unload(const std::string& id, const std::string& version);

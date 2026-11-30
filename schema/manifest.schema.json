@@ -77,11 +77,16 @@
         "required": ["key", "type"],
         "properties": {
           "key": { "type": "string" },
-          "type": { "enum": ["bool", "int", "enum", "string"] },
+          "type": { "enum": ["bool", "int", "enum", "string", "secret"] },
           "default": {},
           "min": { "type": "integer" },
           "max": { "type": "integer" },
-          "values": { "type": "array", "items": { "type": "string" } }
+          "values": { "type": "array", "items": { "type": "string" } },
+          "label": { "type": "string" },
+          "description": { "type": "string" },
+          "scope": { "enum": ["general", "advanced"] },
+          "order": { "type": "integer", "minimum": 0 },
+          "value_labels": { "type": "array", "items": { "type": "string" } }
         }
       }
     },

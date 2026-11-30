@@ -68,14 +68,28 @@ pime_status pime_core_key(pime_session* session, const pime_key_event* event,
                           int* handled) {
     if (handled) *handled = 0;
     if (!session_ok(session, nullptr) || !event) return PIME_INVALID;
-    if (!hal::struct_ok(event->size, event->version, sizeof(pime_key_event)))
+    /* `flags` was appended to the struct; callers built against the shorter
+     * layout still pass, with the flags treated as zero. */
+    if (!hal::struct_ok(event->size, event->version,
+                        offsetof(pime_key_event, flags)))
         return PIME_INVALID;
     if (event->action > PIME_KEY_REPEAT) return PIME_INVALID;
     if (event->text_len && !event->text) return PIME_INVALID;
 
+    pime_key_event key{};
+    key.size = sizeof(key);
+    key.version = event->version;
+    key.keycode = event->keycode;
+    key.modifiers = event->modifiers;
+    key.action = event->action;
+    key.text = event->text;
+    key.text_len = event->text_len;
+    key.time_ms = event->time_ms;
+    if (event->size >= sizeof(pime_key_event)) key.flags = event->flags;
+
     bool result = false;
     pime_status status =
-        session->core->key(session->impl, *event, &result);
+        session->core->key(session->impl, key, &result);
     if (handled) *handled = result ? 1 : 0;
     return status;
 }
@@ -122,6 +136,18 @@ pime_status pime_core_surrounding(pime_session* session,
     return session->core->surrounding(session->impl,
                                       before ? *before : empty,
                                       after ? *after : empty);
+}
+
+pime_status pime_core_surrounding_hint(pime_session* session,
+                                       const pime_text* before,
+                                       const pime_text* after) {
+    if (!session_ok(session, nullptr)) return PIME_INVALID;
+    if (before && !hal::valid_text(*before)) return PIME_INVALID;
+    if (after && !hal::valid_text(*after)) return PIME_INVALID;
+    const pime_text empty = empty_text();
+    return session->core->surrounding_hint(session->impl,
+                                           before ? *before : empty,
+                                           after ? *after : empty);
 }
 
 pime_status pime_core_context(pime_session* session,
