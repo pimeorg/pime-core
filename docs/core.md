@@ -237,6 +237,8 @@ pime_status pime_core_focus(pime_session*, int focused);
 pime_status pime_core_secure(pime_session*, int secure);
 pime_status pime_core_reset(pime_session*);
 pime_status pime_core_audio_in(pime_session*, const pime_audio_frame*);
+pime_status pime_core_clipboard(pime_session*, uint32_t action,
+                                const pime_text* text);   /* UPDATE/OPEN/CLOSE */
 
 /* 平台生命周期；owner 线程 */
 pime_status pime_core_pause(pime_core*);

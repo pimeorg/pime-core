@@ -168,6 +168,8 @@ public:
     pime_status reset(Session* session);
     pime_status audio_in(Session* session, const pime_audio_frame& frame);
     pime_status voice(Session* session, uint32_t action);
+    pime_status clipboard(Session* session, uint32_t action,
+                          const std::string& text);
 
     pime_status pause();
     pime_status resume();

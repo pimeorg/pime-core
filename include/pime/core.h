@@ -82,6 +82,18 @@ PIME_API pime_status pime_core_audio_in(pime_session* session,
 #define PIME_VOICE_CANCEL 2u
 PIME_API pime_status pime_core_voice(pime_session* session, uint32_t action);
 
+/* Clipboard events (owner thread). The host owns the platform clipboard and
+ * forwards what it reads; plugins keep the history and build the list.
+ * UPDATE carries the UTF-8 text that just landed on the clipboard; OPEN asks
+ * the chain for the candidate list (the user pressed the clipboard hotkey);
+ * CLOSE dismisses it. `text` is ignored unless action is UPDATE. */
+#define PIME_CLIPBOARD_UPDATE 0u
+#define PIME_CLIPBOARD_OPEN 1u
+#define PIME_CLIPBOARD_CLOSE 2u
+PIME_API pime_status pime_core_clipboard(pime_session* session,
+                                         uint32_t action,
+                                         const pime_text* text);
+
 /* platform lifecycle (owner thread) */
 PIME_API pime_status pime_core_pause(pime_core* core);
 PIME_API pime_status pime_core_resume(pime_core* core);
