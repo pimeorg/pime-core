@@ -2,6 +2,10 @@
 
 pime-core 是跨平台输入法内核的**原生库**（dll / so / dylib / framework），不是 App。宿主（TSF、InputMethodKit、InputMethodService、IME Kit、IBus/Fcitx5）加载 core 并实现 HAL 回调。
 
+## 第一原则：插件就是一切
+
+**插件就是一切。** 所有输入法业务——分词、词典、语言模型、排序、候选生成与格式化、状态机、学习、标点、键位、schema 语义——全部由插件实现；core 只做编排、调度与稳定 ABI，绝不内置任何具体输入法逻辑。遇到「这里顺手写一点业务」的诱惑一律拒绝，改为新增或扩展插件。
+
 ## 不可违反
 
 1. **业务全在插件**：分词、词典、LM、排序、候选、状态机、学习、标点、键位、schema 语义，core 一律不写。
