@@ -295,6 +295,10 @@ pime_status pime_core_permission(pime_core*, const char* capability,
 - `pime_generation_build` 接收 CBOR 链配置 `{plugins:[{id, version?, alias?, role, settings}]}`；省略 version 时选满足条件的最高版本；同 id 多版本必须用不同 alias；构建后 `activate` 切换当前代，`retire` 退休旧代。
 - `config` 快照 = core 配置 + 代配置 + 插件 `settings`，构建代时冻结；运行中不热改，改配置即构建新代。
 - 代切换：在途同步调用完成后返回；该代 async 结果按 generation 丢弃；插件线程关闭并 join。
+- 设置模型（`include/pime/settings.h`）：`pime_setting_desc` 一次性描述任意设置的 schema（owner / key / type / scope / apply / order / default / min / max / values / value_labels / label / description），`pime_setting_value` 是带类型标签的值。插件设置在 manifest 声明（owner = 链别名），core 内建（外观、引擎参数，owner = `$core`）由 core 声明，二者共用同一模型。
+- `pime_core_setting_catalog` 枚举活跃代的全部描述符（先 `$core` 内建，再按链序各插件）；`pime_core_setting_desc` 按 (owner, key) 取单个描述符；`pime_core_setting_value_get/set` 读写生效值。
+- `apply` 区分生效方式：插件设置 `GENERATION`（值冻结在代里，改值即重建代，`value_set` 返回 `UNSUPPORTED`）；core 内建 `IMMEDIATE`（写 `host_settings_`，立即生效）；会话旋钮 `SESSION`（经 `pime_session_setting_value_get` 读实时值）。内建值不并入 `ConfigSnapshot`，以如实区分两种生效语义。
+- `pime_manifest_settings` 无需 core 实例即可把一份 manifest 的 settings 以描述符回调出去（owner = manifest id），宿主据此渲染 UI，不再自行解 CBOR。
 
 ### 4.3 平台生命周期
 

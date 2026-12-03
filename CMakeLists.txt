@@ -72,14 +72,17 @@ set(PIME_SOURCES
     src/host/native.cpp
     src/host/package.cpp
 
+    src/core/builtin_settings.cpp
     src/core/core.cpp
     src/core/generation.cpp
     src/core/host_bridge.cpp
+    src/core/settings_catalog.cpp
 
     src/hal/hal_core.cpp
     src/hal/hal_manifest.cpp
     src/hal/hal_plugin.cpp
     src/hal/hal_session.cpp
+    src/hal/hal_settings.cpp
 )
 
 if(WIN32)

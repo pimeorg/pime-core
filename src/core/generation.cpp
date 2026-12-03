@@ -494,6 +494,13 @@ pime_status Core::generation_build(const uint8_t* config, uint32_t len,
     built->config = cap::ConfigSnapshot(built->id, std::move(global),
                                         std::move(plugin_configs));
 
+    /* Freeze this generation's plugin settings into the public descriptor
+     * catalog, in chain order. Never mutated afterwards (see Generation). */
+    for (const auto& item : built->chain)
+        for (const auto& spec : item.manifest.settings)
+            built->catalog.add_spec(item.alias, PIME_SETTING_APPLY_GENERATION,
+                                    spec);
+
     const uint64_t id = built->id;
     generations_[id] = std::move(built);
     *generation = id;

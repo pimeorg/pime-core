@@ -7,6 +7,7 @@
 #include "abi.h"
 #include "hal.h"
 #include "core.h"
+#include "settings.h"
 #include "manifest.h"
 #include "plugin.h"
 #include "backend.h"

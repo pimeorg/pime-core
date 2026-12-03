@@ -5,6 +5,7 @@
 #define PIME_CORE_H
 
 #include "hal.h"
+#include "settings.h"
 
 #ifdef __cplusplus
 extern "C" {

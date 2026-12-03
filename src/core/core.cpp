@@ -177,6 +177,11 @@ pime_status Core::initialize() {
         enqueue_async(fire.alias, fire.generation, std::move(payload));
     });
 
+    /* Seed the "$core" built-in values from their declared defaults. */
+    host_settings_.clear();
+    for (const auto& entry : builtin_settings().entries())
+        host_settings_[entry.key] = entry.default_value;
+
     log_.write(PIME_LOG_INFO, "core", "init", "core initialized");
     return PIME_OK;
 }
@@ -1066,6 +1071,42 @@ pime_status Core::setting(const std::string& alias, const std::string& key,
     if (!generation) return PIME_NOT_FOUND;
     if (!generation->config.get(alias, key, out)) return PIME_NOT_FOUND;
     return PIME_OK;
+}
+
+pime_status Core::setting_value(const std::string& owner,
+                                const std::string& key, codec::Value* out) {
+    if (!out) return PIME_INVALID;
+    if (owner == kSettingOwnerCore) {
+        auto it = host_settings_.find(key);
+        if (it == host_settings_.end()) return PIME_NOT_FOUND;
+        *out = it->second;
+        return PIME_OK;
+    }
+    Generation* generation = active_gen();
+    if (!generation) return PIME_NOT_FOUND;
+    if (!generation->config.get(owner, key, out)) return PIME_NOT_FOUND;
+    return PIME_OK;
+}
+
+pime_status Core::host_setting_set(const std::string& key, codec::Value value) {
+    const SettingCatalogEntry* entry =
+        builtin_settings().find(kSettingOwnerCore, key);
+    if (!entry) return PIME_NOT_FOUND;
+    if (entry->apply == PIME_SETTING_APPLY_SESSION) return PIME_UNSUPPORTED;
+    host_settings_[key] = std::move(value);
+    return PIME_OK;
+}
+
+const SettingCatalog* Core::plugin_settings() const {
+    auto it = generations_.find(active_generation_);
+    return it == generations_.end() ? nullptr : &it->second->catalog;
+}
+
+const SettingCatalogEntry* Core::find_setting(const std::string& owner,
+                                              const std::string& key) const {
+    if (owner == kSettingOwnerCore) return builtin_settings().find(owner, key);
+    const SettingCatalog* catalog = plugin_settings();
+    return catalog ? catalog->find(owner, key) : nullptr;
 }
 
 pime_status Core::store_scan(const std::string& alias,

@@ -22,3 +22,13 @@
 - [x] Lua 5.4.8 + curl-ws + zlib + mbedTLS 静态链入（Android 宿主导入目标）
 - [x] `pime.json` / `pime.compress` / WS 二进制帧 / `audio.capture_*`
 - [x] 云端 ASR Lua 插件（火山 bigmodel_async、腾讯 V2、阿里百炼 FunASR）实机跑通
+
+## 设置数据结构 ABI（公开、统一模型）
+
+- [x] `include/pime/settings.h`：`pime_setting_type/scope/apply` 枚举、`pime_setting_value`、`pime_setting_desc`
+- [x] core 内建设置目录 `$core`（theme / candidate_* / chain / prefetch_budget / candidate_budget / 会话 page_size）
+- [x] `SettingCatalog`：manifest `SettingSpec → pime_setting_desc` 单一转换；每代冻结插件设置
+- [x] 公开 API：catalog / desc / value_get / value_set / session_get / `pime_manifest_settings`
+- [x] ABI 只追加：`pimeabi dump` 重生成 `schema/abi.txt`，minor 1.0 → 1.1
+- [x] 单测：描述符字段、生效值、内建 set 往返、插件 set=UNSUPPORTED、bare manifest
+- [x] 宿主 pime-win 迁移：`chain_file` 改用 `pime_manifest_settings`，删除 schema CBOR 解码

@@ -97,7 +97,11 @@ std::string manifest_text() {
         "limits:\n"
         "  state_kb: 64\n"
         "  workspace_kb: 256\n"
-        "  max_frame_bytes: 65536\n";
+        "  max_frame_bytes: 65536\n"
+        "settings:\n"
+        "  - { key: flag_on, type: bool, default: true, label: 开关, scope: general, order: 10 }\n"
+        "  - { key: page_size, type: int, default: 5, min: 1, max: 9, label: 每页候选, scope: general, order: 20 }\n"
+        "  - { key: mode, type: enum, values: [a, b], default: a, label: 模式, scope: advanced, order: 30, value_labels: [甲, 乙] }\n";
 }
 
 std::vector<uint8_t> generation_config() {
@@ -318,6 +322,179 @@ TEST(core_plugin_unload_busy) {
     CHECK(pime_plugin_unload(fixture.core, &ref) == PIME_BUSY);
     CHECK(pime_plugin_enable(fixture.core, &ref, 0) == PIME_OK);
     CHECK(pime_plugin_enable(fixture.core, &ref, 1) == PIME_OK);
+}
+
+namespace {
+
+struct CapturedSetting {
+    std::string owner;
+    std::string key;
+    std::string label;
+    uint32_t type = 0;
+    uint32_t scope = 0;
+    uint32_t apply = 0;
+    int64_t order = 0;
+    int64_t min_value = 0;
+    int64_t max_value = 0;
+    std::string default_text;
+    std::vector<std::string> values;
+    std::vector<std::string> value_labels;
+};
+
+void capture_desc(void* ud, const pime_setting_desc* desc) {
+    auto* out = static_cast<std::vector<CapturedSetting>*>(ud);
+    CapturedSetting item;
+    item.owner.assign(desc->owner ? desc->owner : "", desc->owner_len);
+    item.key.assign(desc->key ? desc->key : "", desc->key_len);
+    item.label.assign(desc->label ? desc->label : "", desc->label_len);
+    item.type = desc->type;
+    item.scope = desc->scope;
+    item.apply = desc->apply;
+    item.order = desc->order;
+    item.min_value = desc->min_value;
+    item.max_value = desc->max_value;
+    if (desc->default_value.text)
+        item.default_text.assign(desc->default_value.text,
+                                 desc->default_value.text_len);
+    for (uint32_t i = 0; i < desc->value_count; ++i)
+        item.values.emplace_back(desc->values[i].text ? desc->values[i].text : "",
+                                 desc->values[i].text_len);
+    for (uint32_t i = 0; i < desc->value_label_count; ++i)
+        item.value_labels.emplace_back(
+            desc->value_labels[i].text ? desc->value_labels[i].text : "",
+            desc->value_labels[i].text_len);
+    out->push_back(std::move(item));
+}
+
+const CapturedSetting* find_setting(const std::vector<CapturedSetting>& all,
+                                    const std::string& owner,
+                                    const std::string& key) {
+    for (const auto& item : all)
+        if (item.owner == owner && item.key == key) return &item;
+    return nullptr;
+}
+
+pime_setting_value make_value() {
+    pime_setting_value value{};
+    value.size = sizeof(value);
+    value.version = PIME_ABI_MAJOR;
+    return value;
+}
+
+}  // namespace
+
+TEST(core_settings_catalog_and_values) {
+    Fixture fixture;
+    CHECK(fixture.setup());
+    if (!fixture.core) return;
+
+    std::vector<CapturedSetting> catalog;
+    CHECK(pime_core_setting_catalog(fixture.core, &capture_desc, &catalog) ==
+          PIME_OK);
+
+    /* Core built-in: enum theme, general scope, immediate apply, default
+     * "system" with three choices. */
+    const CapturedSetting* theme =
+        find_setting(catalog, PIME_SETTING_OWNER_CORE, "theme");
+    CHECK(theme != nullptr);
+    if (theme) {
+        CHECK_EQ(theme->type, static_cast<uint32_t>(PIME_SETTING_ENUM));
+        CHECK_EQ(theme->scope, static_cast<uint32_t>(PIME_SETTING_SCOPE_GENERAL));
+        CHECK_EQ(theme->apply, static_cast<uint32_t>(PIME_SETTING_APPLY_IMMEDIATE));
+        CHECK_EQ(theme->default_text, std::string("system"));
+        CHECK(theme->values.size() == 3u);
+    }
+
+    /* Plugin-declared enum, advanced, ordered after the general rows, with
+     * manifest-supplied value labels (no host hard-coding). */
+    const CapturedSetting* mode = find_setting(catalog, "test.ime", "mode");
+    CHECK(mode != nullptr);
+    if (mode) {
+        CHECK_EQ(mode->type, static_cast<uint32_t>(PIME_SETTING_ENUM));
+        CHECK_EQ(mode->scope, static_cast<uint32_t>(PIME_SETTING_SCOPE_ADVANCED));
+        CHECK_EQ(mode->apply, static_cast<uint32_t>(PIME_SETTING_APPLY_GENERATION));
+        CHECK_EQ(mode->order, static_cast<int64_t>(30));
+        CHECK(mode->values.size() == 2u);
+        CHECK(mode->value_labels.size() == 2u);
+        if (mode->value_labels.size() == 2u)
+            CHECK_EQ(mode->value_labels[1], std::string("乙"));
+    }
+
+    /* The core page_size built-in is session-scoped. */
+    const CapturedSetting* session_page =
+        find_setting(catalog, PIME_SETTING_OWNER_CORE, "page_size");
+    CHECK(session_page != nullptr);
+    if (session_page)
+        CHECK_EQ(session_page->apply,
+                 static_cast<uint32_t>(PIME_SETTING_APPLY_SESSION));
+
+    /* Effective plugin value comes from the generation snapshot. */
+    pime_setting_value value = make_value();
+    int found = -1;
+    CHECK(pime_core_setting_value_get(fixture.core, "test.ime", 8, "page_size",
+                                      9, &value, &found) == PIME_OK);
+    CHECK_EQ(found, 1);
+    CHECK_EQ(value.type, static_cast<uint32_t>(PIME_SETTING_INT));
+    CHECK_EQ(value.integer, static_cast<int64_t>(5));
+
+    /* Effective built-in value comes from the immediate host store, and a set
+     * round-trips. */
+    pime_setting_value builtin = make_value();
+    found = -1;
+    CHECK(pime_core_setting_value_get(fixture.core, PIME_SETTING_OWNER_CORE, 5,
+                                      "theme", 5, &builtin, &found) == PIME_OK);
+    CHECK_EQ(found, 1);
+    CHECK(std::string(builtin.text, builtin.text_len) == "system");
+
+    std::string dark = "dark";
+    pime_setting_value set = make_value();
+    set.type = PIME_SETTING_ENUM;
+    set.text = dark.data();
+    set.text_len = static_cast<uint32_t>(dark.size());
+    CHECK(pime_core_setting_value_set(fixture.core, PIME_SETTING_OWNER_CORE, 5,
+                                      "theme", 5, &set) == PIME_OK);
+    found = -1;
+    CHECK(pime_core_setting_value_get(fixture.core, PIME_SETTING_OWNER_CORE, 5,
+                                      "theme", 5, &builtin, &found) == PIME_OK);
+    CHECK_EQ(found, 1);
+    CHECK(std::string(builtin.text, builtin.text_len) == "dark");
+
+    /* Plugin settings are frozen: setting one directly is unsupported. */
+    pime_setting_value plugin_set = make_value();
+    plugin_set.type = PIME_SETTING_BOOL;
+    plugin_set.boolean = 0;
+    CHECK(pime_core_setting_value_set(fixture.core, "test.ime", 8, "flag_on", 7,
+                                      &plugin_set) == PIME_UNSUPPORTED);
+
+    /* Descriptor lookup by (owner, key) carries the int range. */
+    pime_setting_desc desc{};
+    desc.size = sizeof(desc);
+    desc.version = PIME_ABI_MAJOR;
+    CHECK(pime_core_setting_desc(fixture.core, PIME_SETTING_OWNER_CORE, 5,
+                                 "candidate_font", 14, &desc) == PIME_OK);
+    CHECK_EQ(desc.type, static_cast<uint32_t>(PIME_SETTING_INT));
+    CHECK_EQ(desc.min_value, static_cast<int64_t>(12));
+
+    /* Session accessor reads the live per-session page size. */
+    pime_setting_value live = make_value();
+    found = -1;
+    CHECK(pime_session_setting_value_get(fixture.session, PIME_SETTING_OWNER_CORE,
+                                         5, "page_size", 9, &live, &found) ==
+          PIME_OK);
+    CHECK_EQ(found, 1);
+    CHECK_EQ(live.type, static_cast<uint32_t>(PIME_SETTING_INT));
+
+    /* A bare manifest describe needs no core instance. */
+    std::vector<CapturedSetting> manifest_settings;
+    const std::filesystem::path manifest_path = fixture.package / "manifest.yaml";
+    const std::string manifest_str = manifest_path.string();
+    CHECK(pime_manifest_settings(manifest_str.c_str(),
+                                 static_cast<uint32_t>(manifest_str.size()),
+                                 &capture_desc, &manifest_settings) == PIME_OK);
+    const CapturedSetting* bare_mode =
+        find_setting(manifest_settings, "test.ime", "mode");
+    CHECK(bare_mode != nullptr);
+    if (bare_mode) CHECK(bare_mode->values.size() == 2u);
 }
 
 TEST(core_permission_and_validation) {

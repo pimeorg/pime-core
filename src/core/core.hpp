@@ -26,8 +26,10 @@
 #include "capabilities/store/store.hpp"
 #include "capabilities/timer/timer.hpp"
 #include "capabilities/workspace/workspace.hpp"
+#include "builtin_settings.hpp"
 #include "codec/cbor.hpp"
 #include "codec/manifest.hpp"
+#include "settings_catalog.hpp"
 #include "host/host_ops.hpp"
 #include "host/package.hpp"
 #include "host/plugin_instance.hpp"
@@ -99,6 +101,9 @@ struct Generation {
     uint64_t id = 0;
     std::deque<ChainItem> chain;
     cap::ConfigSnapshot config;
+    /* Plugin-declared settings for this generation, frozen at build time. Built
+     * once and never mutated so the descriptor pointers stay stable. */
+    SettingCatalog catalog;
     uint32_t workspace_bytes = 256 * 1024;
     bool retired = false;
 };
@@ -188,6 +193,20 @@ public:
      * override). PIME_NOT_FOUND when the alias or key is unknown. */
     pime_status setting(const std::string& alias, const std::string& key,
                         codec::Value* out);
+
+    /* Unified lookup: "$core" reads host_settings_; any other owner reads the
+     * active generation snapshot. */
+    pime_status setting_value(const std::string& owner, const std::string& key,
+                              codec::Value* out);
+    /* Apply a built-in setting value immediately (only "$core" keys that are
+     * declared and not session-scoped). */
+    pime_status host_setting_set(const std::string& key, codec::Value value);
+
+    /* Descriptor catalog access for the HAL: plugin settings of the active
+     * generation (nullptr when none) and a combined (owner,key) lookup. */
+    const SettingCatalog* plugin_settings() const;
+    const SettingCatalogEntry* find_setting(const std::string& owner,
+                                            const std::string& key) const;
 
     pime_status plugin_load(const std::string& package_dir);
     pime_status plugin_unload(const std::string& id, const std::string& version);
@@ -304,6 +323,12 @@ private:
     std::map<uint64_t, std::unique_ptr<Session>> sessions_;
     uint64_t next_session_ = 1;
     std::map<std::string, uint64_t> last_session_by_alias_;
+
+    /* Current values of "$core" built-in settings, seeded from the builtin
+     * defaults at initialize and updated by host_setting_set. Deliberately kept
+     * out of ConfigSnapshot: built-ins apply immediately, plugin settings are
+     * frozen per generation. */
+    std::map<std::string, codec::Value> host_settings_;
 
     std::vector<std::unique_ptr<InstalledPlugin>> installed_;
     std::map<uint64_t, std::unique_ptr<Generation>> generations_;

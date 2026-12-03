@@ -123,3 +123,12 @@ Lua 适配层第一次在真实运行时上跑通，并按「ASR 官方插件」
   常驻整份文件拷贝；新增 `AssetService::stream` + `platform::read_file_range`。
 - WASM 实例线性内存堆按 manifest `limits.memory_mb` 分配（下限 8 MB）；此前固定
   8 MB，WAMR 不会为 `module_malloc` 自动扩容，大资产会失败。
+
+## 设置数据结构公开 ABI（2026-12）
+
+- 背景：用户提出「插件就是一切」，要求把设置数据结构在 core 统一定义并作为公开 ABI 暴露，宿主不再重复 schema、不再自行解 CBOR。环境：Windows + MSVC（pime-win）与 MinGW（pime-core）。
+- 设计：新增 `include/pime/settings.h`（`pime_setting_desc` + `pime_setting_value` + type/scope/apply 枚举）。core 内部仍用 `codec::SettingSpec` / `cap::ConfigSnapshot`，在 `SettingCatalog` 边界一次性转成公开描述符；`$core` 内建设置（外观 / 引擎 / 会话）与插件声明设置共用同一模型。`apply` 如实区分 GENERATION（冻结，改值=重建代）/ IMMEDIATE（立即生效）/ SESSION（每会话读取）。
+- API：`pime_core_setting_catalog` / `pime_core_setting_desc` / `pime_core_setting_value_get|set` / `pime_session_setting_value_get` / `pime_manifest_settings`（无 core 实例）。
+- ABI：纯追加，`schema/abi.txt` 重生成，minor 1.0 → 1.1；`pimeabi check` 通过。
+- 宿主：pime-win `chain_file.cpp` 改用 `pime_manifest_settings`，删除 `ReadManifestSetting` / schema CBOR 解码；`PluginSettingSpec` 由描述符填充，设置窗口逻辑不变。
+- 验证：core 单测 22 项通过（含新增 settings 测试）；pime-win MSVC 全量构建通过，`--keys nihao` → 你好。

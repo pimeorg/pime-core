@@ -12,6 +12,7 @@
 #include <pime/core.h>
 #include <pime/hal.h>
 #include <pime/plugin.h>
+#include <pime/settings.h>
 
 #include "util/result.hpp"
 
@@ -214,6 +215,44 @@ void collect(Report* report) {
     PIME_FIELD(pime_ml_backend, run)
     PIME_FIELD(pime_ml_backend, cancel)
     PIME_FIELD(pime_ml_backend, free)
+
+    PIME_STRUCT(pime_setting_value)
+    PIME_FIELD(pime_setting_value, size)
+    PIME_FIELD(pime_setting_value, version)
+    PIME_FIELD(pime_setting_value, type)
+    PIME_FIELD(pime_setting_value, boolean)
+    PIME_FIELD(pime_setting_value, integer)
+    PIME_FIELD(pime_setting_value, text)
+    PIME_FIELD(pime_setting_value, text_len)
+    PIME_FIELD(pime_setting_value, reserved)
+
+    PIME_STRUCT(pime_setting_desc)
+    PIME_FIELD(pime_setting_desc, size)
+    PIME_FIELD(pime_setting_desc, version)
+    PIME_FIELD(pime_setting_desc, owner)
+    PIME_FIELD(pime_setting_desc, owner_len)
+    PIME_FIELD(pime_setting_desc, key)
+    PIME_FIELD(pime_setting_desc, key_len)
+    PIME_FIELD(pime_setting_desc, type)
+    PIME_FIELD(pime_setting_desc, scope)
+    PIME_FIELD(pime_setting_desc, apply)
+    PIME_FIELD(pime_setting_desc, reserved)
+    PIME_FIELD(pime_setting_desc, order)
+    PIME_FIELD(pime_setting_desc, default_value)
+    PIME_FIELD(pime_setting_desc, has_default)
+    PIME_FIELD(pime_setting_desc, has_min)
+    PIME_FIELD(pime_setting_desc, min_value)
+    PIME_FIELD(pime_setting_desc, has_max)
+    PIME_FIELD(pime_setting_desc, reserved2)
+    PIME_FIELD(pime_setting_desc, max_value)
+    PIME_FIELD(pime_setting_desc, values)
+    PIME_FIELD(pime_setting_desc, value_count)
+    PIME_FIELD(pime_setting_desc, value_labels)
+    PIME_FIELD(pime_setting_desc, value_label_count)
+    PIME_FIELD(pime_setting_desc, label)
+    PIME_FIELD(pime_setting_desc, label_len)
+    PIME_FIELD(pime_setting_desc, description)
+    PIME_FIELD(pime_setting_desc, description_len)
 
 #undef PIME_FIELD
 #undef PIME_STRUCT
