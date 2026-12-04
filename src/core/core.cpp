@@ -985,12 +985,13 @@ pime_status Core::voice(Session* session, uint32_t action) {
 pime_status Core::clipboard(Session* session, uint32_t action,
                             const std::string& text) {
     if (!session) return PIME_INVALID;
-    if (action > PIME_CLIPBOARD_SEARCH) return PIME_INVALID;
+    if (action > PIME_CLIPBOARD_SEARCH && action != PIME_CLIPBOARD_COMMAND)
+        return PIME_INVALID;
     if (session->secure) return PIME_DENIED;
     Value value = make_map();
     value.set("type", text_value("clipboard"));
     value.set("action", Value::uint_v(action));
-    if ((action == PIME_CLIPBOARD_UPDATE || action == PIME_CLIPBOARD_SEARCH) &&
+    if (action != PIME_CLIPBOARD_OPEN && action != PIME_CLIPBOARD_CLOSE &&
         !text.empty())
         value.set("text", Value::text_v(text));
     std::vector<Value> commands;

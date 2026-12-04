@@ -92,6 +92,11 @@ PIME_API pime_status pime_core_voice(pime_session* session, uint32_t action);
 #define PIME_CLIPBOARD_OPEN 1u
 #define PIME_CLIPBOARD_CLOSE 2u
 #define PIME_CLIPBOARD_SEARCH 3u
+/* COMMAND carries an implementation-defined text payload (the Windows host
+ * sends a flat k=v record) for entry mutations: note/edit, batch pin/delete,
+ * import, a fetched URL title, clear-unpinned and similar. The chain decides
+ * what it understands; an unknown payload is ignored. */
+#define PIME_CLIPBOARD_COMMAND 7u
 PIME_API pime_status pime_core_clipboard(pime_session* session,
                                          uint32_t action,
                                          const pime_text* text);

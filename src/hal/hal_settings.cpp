@@ -33,9 +33,14 @@ void value_to_public(uint32_t type, const codec::Value& value,
     } else if (type == PIME_SETTING_INT) {
         out->integer = value.as_int();
     } else {
+        /* `value` is a temporary owned by the call site; a pointer into it
+         * would dangle as soon as pime_core_setting_value_get returns. Keep
+         * the text until the next lookup on this thread. */
+        static thread_local std::string scratch;
         const std::string_view text = value.as_text();
-        out->text = text.data();
-        out->text_len = static_cast<uint32_t>(text.size());
+        scratch.assign(text.data(), text.size());
+        out->text = scratch.data();
+        out->text_len = static_cast<uint32_t>(scratch.size());
     }
 }
 
