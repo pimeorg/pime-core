@@ -170,6 +170,8 @@ public:
     pime_status voice(Session* session, uint32_t action);
     pime_status clipboard(Session* session, uint32_t action,
                           const std::string& text);
+    pime_status clipboard_action(Session* session, uint32_t action,
+                                 uint32_t index, uint32_t filter);
 
     pime_status pause();
     pime_status resume();

@@ -224,4 +224,13 @@ pime_status pime_core_clipboard(pime_session* session, uint32_t action,
     return session->core->clipboard(session->impl, action, content);
 }
 
+pime_status pime_core_clipboard_action(pime_session* session, uint32_t action,
+                                       uint32_t index, uint32_t filter) {
+    if (!session_ok(session, nullptr)) return PIME_INVALID;
+    if (action < PIME_CLIPBOARD_PIN || action > PIME_CLIPBOARD_FILTER)
+        return PIME_INVALID;
+    return session->core->clipboard_action(session->impl, action, index,
+                                           filter);
+}
+
 }  // extern "C"

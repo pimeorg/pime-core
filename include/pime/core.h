@@ -96,6 +96,18 @@ PIME_API pime_status pime_core_clipboard(pime_session* session,
                                          uint32_t action,
                                          const pime_text* text);
 
+/* Clipboard panel commands (owner thread). `index` is the position in the
+ * plugin's current filtered list; `filter` is the active tab (0 all, 1 text,
+ * 2 links, 3 files, 4 pinned). The plugin updates its store and re-emits the
+ * list through the usual candidates command. */
+#define PIME_CLIPBOARD_PIN 4u
+#define PIME_CLIPBOARD_DELETE 5u
+#define PIME_CLIPBOARD_FILTER 6u
+PIME_API pime_status pime_core_clipboard_action(pime_session* session,
+                                                uint32_t action,
+                                                uint32_t index,
+                                                uint32_t filter);
+
 /* platform lifecycle (owner thread) */
 PIME_API pime_status pime_core_pause(pime_core* core);
 PIME_API pime_status pime_core_resume(pime_core* core);

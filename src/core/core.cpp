@@ -997,6 +997,21 @@ pime_status Core::clipboard(Session* session, uint32_t action,
     return run_event(session, value, nullptr, &commands);
 }
 
+pime_status Core::clipboard_action(Session* session, uint32_t action,
+                                   uint32_t index, uint32_t filter) {
+    if (!session) return PIME_INVALID;
+    if (action < PIME_CLIPBOARD_PIN || action > PIME_CLIPBOARD_FILTER)
+        return PIME_INVALID;
+    if (session->secure) return PIME_DENIED;
+    Value value = make_map();
+    value.set("type", text_value("clipboard"));
+    value.set("action", Value::uint_v(action));
+    value.set("index", Value::uint_v(index));
+    value.set("filter", Value::uint_v(filter));
+    std::vector<Value> commands;
+    return run_event(session, value, nullptr, &commands);
+}
+
 /* --------------------------- lifecycle --------------------------------- */
 
 pime_status Core::pause() {
