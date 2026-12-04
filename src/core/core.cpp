@@ -283,9 +283,19 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
     /* A plugin may ask the core to commit the current composition before this
      * key is processed (`precommit`). The probe pass mutates plugin state, so
      * snapshot it and replay the key after a synthetic Space commit. */
+    const std::string key_text =
+        is_key_event ? string_field(event, "text") : std::string();
+    bool maybe_precommit = false;
+    if (is_key_event && key_text.size() == 1) {
+        const unsigned char c = static_cast<unsigned char>(key_text[0]);
+        maybe_precommit =
+            c > 0x20 && c < 0x7F &&
+            !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9'));
+    }
     std::map<std::string, Value> state_snapshot;
     std::map<std::string, uint32_t> schema_snapshot;
-    if (depth == 0 && is_key_event) {
+    if (depth == 0 && maybe_precommit) {
         state_snapshot = session->state;
         schema_snapshot = session->state_schema;
     }
@@ -417,7 +427,7 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
     active_workspace_ = previous_workspace;
     if (result != PIME_OK) return result;
 
-    if (depth == 0 && is_key_event && commands) {
+    if (depth == 0 && maybe_precommit && commands) {
         bool precommit = false;
         for (const Value& command : *commands) {
             if (command.is_map() &&
