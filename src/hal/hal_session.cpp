@@ -213,9 +213,11 @@ pime_status pime_core_voice(pime_session* session, uint32_t action) {
 pime_status pime_core_clipboard(pime_session* session, uint32_t action,
                                 const pime_text* text) {
     if (!session_ok(session, nullptr)) return PIME_INVALID;
-    if (action > PIME_CLIPBOARD_CLOSE) return PIME_INVALID;
+    if (action > PIME_CLIPBOARD_SEARCH) return PIME_INVALID;
     if (text && !hal::valid_text(*text)) return PIME_INVALID;
-    if (action == PIME_CLIPBOARD_UPDATE && !text) return PIME_INVALID;
+    if ((action == PIME_CLIPBOARD_UPDATE || action == PIME_CLIPBOARD_SEARCH) &&
+        !text)
+        return PIME_INVALID;
     std::string content;
     if (text && text->text && text->text_len)
         content.assign(text->text, text->text_len);

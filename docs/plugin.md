@@ -35,7 +35,7 @@ input  = { event, state_in, workspace, context, config, assets }
 output = { state_out, workspace_delta[], handled, commands[] }
 ```
 
-- `event`：key / text / touch / candidate / surrounding / context / focus / secure / reset / clipboard / timer / net.* / net.state / audio.* / audio.focus / audio.route / ml.* / permission。`clipboard` 由宿主投递：`action` 为 `0`（UPDATE，带 `text`）、`1`（OPEN，用户按了剪贴板热键）、`2`（CLOSE）；历史与候选由插件维护。
+- `event`：key / text / touch / candidate / surrounding / context / focus / secure / reset / clipboard / timer / net.* / net.state / audio.* / audio.focus / audio.route / ml.* / permission。`clipboard` 由宿主投递：`action` 为 `0`（UPDATE，带 `text`）、`1`（OPEN，用户按了剪贴板热键）、`2`（CLOSE）、`3`（SEARCH，带用户在列表里输入的 `text`）；历史与候选由插件维护。
 - `state`：插件私有字节，头部含 plugin version 与 `state_schema`；core 按会话保存并原样回传；默认上限 64KB，清单可调至 1MB。
 - `workspace`：同一次链调用内共享的有界键值区，默认 256KB；所有插件可读，写入自动加自身前缀 `plugin/<id>/`；`set` 先记入本次调用的 `workspace_delta`，插件成功即合并（下游可见），失败丢弃。
 - `workspace.set(k)` 写入 `plugin/<id>/k`；读自身可用短键，读其他插件用完整键 `plugin/<id>/k`。
