@@ -23,7 +23,7 @@
 #endif
 
 #define PIME_ABI_MAJOR 1u
-#define PIME_ABI_MINOR 1u
+#define PIME_ABI_MINOR 2u
 
 #ifdef __cplusplus
 extern "C" {

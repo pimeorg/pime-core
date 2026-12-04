@@ -249,6 +249,9 @@ typedef struct {
     pime_status (*notify)(void* ud, pime_status code);
     void (*on_log)(void* ud, const pime_log_record*);
     void (*wake)(void* ud);
+    /* A plugin-owned text strip (for example the address in URL mode). Empty
+     * text hides it. The host draws it instead of a document preedit. */
+    pime_status (*set_strip)(void* ud, const pime_text*);
 } pime_host_sink;
 
 #ifdef __cplusplus

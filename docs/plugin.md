@@ -43,11 +43,12 @@ output = { state_out, workspace_delta[], handled, commands[] }
 - workspace 只覆盖同步链；异步插件在 `on_event` 内自行完成后续处理。
 - `context`：app id（需授权）、字段类型、输入类型、locale、候选页大小、宿主能力位。
 - `config`、`assets`：只读，来自不可变快照。
-- `handled`：任一插件置 true 或产生命令，core 认为按键已消费；全 false 才放行。
+- `handled`：插件声明按键是否消费；未置 true 时宿主放行原始按键（即使产生了命令）。
 - `commands`：
   - `composition(text, cursor, segments[])`：预编辑文本、光标位置、分段高亮。
   - `commit(text)`：提交。
   - `candidates(list)`：完整有序候选，最多 `candidates_max` 条，宿主自行分页；候选可带 `comment`、`label`。
+  - `strip(text)`：宿主自绘的文本条（网址模式）；空文本隐藏，提交用 `commit`。
   - `hide`、`notify(code)`、`beep`、`clear_ink`。
 
 异步事件忽略 `handled`，`commands` 照常应用。`process` 与 `on_event` 返回同一 output；异步结果带 `generation`，代不匹配丢弃。UTF-8 贯穿全部数据，结构带 `size/version`，禁止宿主指针。

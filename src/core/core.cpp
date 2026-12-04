@@ -543,6 +543,16 @@ pime_status Core::apply_command(Session* session, const codec::Value& command) {
         if (!sink_.hide_candidates) return PIME_UNSUPPORTED;
         return sink_.hide_candidates(sink_ud_);
     }
+    if (type == "strip") {
+        if (!sink_.set_strip) return PIME_UNSUPPORTED;
+        std::string text = string_field(command, "text");
+        pime_text value{};
+        value.size = sizeof(value);
+        value.version = PIME_ABI_MAJOR;
+        value.text = text.data();
+        value.text_len = static_cast<uint32_t>(text.size());
+        return sink_.set_strip(sink_ud_, &value);
+    }
     if (type == "audio_out") {
         if (!sink_.audio_out) return PIME_UNSUPPORTED;
         std::vector<uint8_t> data = bytes_field(command, "data");

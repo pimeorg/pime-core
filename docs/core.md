@@ -196,6 +196,7 @@ typedef struct {
   pime_status (*notify)(void* ud, pime_status code);
   void (*on_log)(void* ud, const pime_log_record*);
   void (*wake)(void* ud);   /* 任意 core 线程可调用，宿主调度 pump */
+  pime_status (*set_strip)(void* ud, const pime_text*);  /* 插件自绘文本条，空文本隐藏 */
 } pime_host_sink;
 
 pime_core* pime_core_create(const pime_core_config*, const pime_host_sink*,

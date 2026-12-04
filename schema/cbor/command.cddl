@@ -3,7 +3,7 @@
 ; PIME_UNSUPPORTED.
 
 command = set_composition / commit / show_candidates / hide_candidates /
-          audio_out / beep / clear_ink / notify / log / metric
+          strip / audio_out / beep / clear_ink / notify / log / metric
 
 set_composition = {
     "type": "set_composition",
@@ -22,6 +22,10 @@ show_candidates = {
 }
 
 hide_candidates = { "type": "hide_candidates" }
+
+; A plugin-owned text strip drawn outside the document (URL mode). An empty
+; text hides it. Selecting/committing the strip uses a normal commit command.
+strip = { "type": "strip", text: tstr }
 
 audio_out = {
     "type": "audio_out",
