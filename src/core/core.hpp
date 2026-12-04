@@ -79,6 +79,10 @@ struct Session {
      * so a key event can decide without a separate surrounding pass. */
     std::string surrounding_before;
     std::string surrounding_after;
+    /* Plugin-owned display state, exposed back to plugins so a preprocess
+     * plugin can tell whether a preedit or a strip is active. */
+    std::string composition;
+    std::string strip;
     bool focused = true;
     bool secure = false;
     std::map<std::string, codec::Value> state;
@@ -249,7 +253,8 @@ private:
     };
 
     pime_status run_event(Session* session, const codec::Value& event,
-                          bool* handled, std::vector<codec::Value>* commands);
+                          bool* handled, std::vector<codec::Value>* commands,
+                          int depth = 0);
     pime_status ingest_output(Session* session, const ChainItem& item,
                               const codec::Value& output,
                               cap::Workspace* workspace, bool* handled,

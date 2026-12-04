@@ -270,11 +270,25 @@ phl::ContextCache* Core::ctx_cache(uint64_t session_id) {
 }
 
 pime_status Core::run_event(Session* session, const codec::Value& event,
-                            bool* handled, std::vector<Value>* commands) {
+                            bool* handled, std::vector<Value>* commands,
+                            int depth) {
     if (handled) *handled = false;
     if (commands) commands->clear();
     Generation* generation = active_gen();
     if (!generation) return PIME_NOT_FOUND;
+
+    const bool is_key_event =
+        event.is_map() && event.has("type") &&
+        string_field(event, "type") == "key";
+    /* A plugin may ask the core to commit the current composition before this
+     * key is processed (`precommit`). The probe pass mutates plugin state, so
+     * snapshot it and replay the key after a synthetic Space commit. */
+    std::map<std::string, Value> state_snapshot;
+    std::map<std::string, uint32_t> schema_snapshot;
+    if (depth == 0 && is_key_event) {
+        state_snapshot = session->state;
+        schema_snapshot = session->state_schema;
+    }
 
     cap::Workspace workspace(generation->workspace_bytes);
     workspace.reset();
@@ -330,7 +344,7 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
 
         std::vector<uint8_t> input;
         input.reserve(workspace_wire.size() + 512);
-        input.push_back(0xAA); /* map(10) */
+        input.push_back(0xAC); /* map(12) */
         append_raw_field(&input, "event", ev_wire);
         append_field(&input, "state", state_value);
         append_field(&input, "config", config_value);
@@ -341,6 +355,9 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
         append_field(&input, "host_caps", host_caps_value);
         append_field(&input, "generation", generation_value);
         append_field(&input, "plugin", plugin_value);
+        append_field(&input, "composition",
+                     text_value(session->composition));
+        append_field(&input, "strip", text_value(session->strip));
 #ifdef PIME_PROFILE_TIMING
         const auto profile_t2 = ProfileClock::now();
 #endif
@@ -399,6 +416,37 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
 
     active_workspace_ = previous_workspace;
     if (result != PIME_OK) return result;
+
+    if (depth == 0 && is_key_event && commands) {
+        bool precommit = false;
+        for (const Value& command : *commands) {
+            if (command.is_map() &&
+                string_field(command, "type") == "precommit") {
+                precommit = true;
+                break;
+            }
+        }
+        if (precommit) {
+            session->state = state_snapshot;
+            session->state_schema = schema_snapshot;
+            commands->clear();
+
+            Value space = make_map();
+            space.set("type", text_value("key"));
+            space.set("keycode", Value::uint_v(0x20));
+            space.set("modifiers", Value::uint_v(0));
+            space.set("action", Value::uint_v(PIME_KEY_DOWN));
+            space.set("time_ms", Value::uint_v(0));
+            space.set("text", Value::text_v(std::string_view(" ", 1)));
+            bool space_handled = false;
+            std::vector<Value> space_commands;
+            pime_status status =
+                run_event(session, space, &space_handled, &space_commands,
+                          depth + 1);
+            if (status != PIME_OK) return status;
+            return run_event(session, event, handled, commands, depth + 1);
+        }
+    }
 
     if (commands && !commands->empty()) {
         result = apply_commands(session, *commands);
@@ -490,7 +538,13 @@ pime_status Core::apply_command(Session* session, const codec::Value& command) {
         composition.cursor = cursor;
         composition.segments = segments.empty() ? nullptr : segments.data();
         composition.segment_count = static_cast<uint32_t>(segments.size());
+        if (session) session->composition = text;
         return sink_.set_composition(sink_ud_, &composition);
+    }
+    if (type == "precommit") {
+        /* Handled by run_event before commands are applied; a stray one from
+         * an async event is simply ignored. */
+        return PIME_OK;
     }
     if (type == "commit") {
         if (!sink_.commit) return PIME_UNSUPPORTED;
@@ -500,6 +554,7 @@ pime_status Core::apply_command(Session* session, const codec::Value& command) {
         value.version = PIME_ABI_MAJOR;
         value.text = text.data();
         value.text_len = static_cast<uint32_t>(text.size());
+        if (session) session->composition.clear();
         return sink_.commit(sink_ud_, &value);
     }
     if (type == "show_candidates") {
@@ -551,6 +606,7 @@ pime_status Core::apply_command(Session* session, const codec::Value& command) {
         value.version = PIME_ABI_MAJOR;
         value.text = text.data();
         value.text_len = static_cast<uint32_t>(text.size());
+        if (session) session->strip = text;
         return sink_.set_strip(sink_ud_, &value);
     }
     if (type == "audio_out") {

@@ -49,6 +49,7 @@ output = { state_out, workspace_delta[], handled, commands[] }
   - `commit(text)`：提交。
   - `candidates(list)`：完整有序候选，最多 `candidates_max` 条，宿主自行分页；候选可带 `comment`、`label`。
   - `strip(text)`：宿主自绘的文本条（网址模式）；空文本隐藏，提交用 `commit`。
+  - `precommit`：本次按键生效前先对当前组合跑一次 Space（提交候选），然后重放本次按键。
   - `hide`、`notify(code)`、`beep`、`clear_ink`。
 
 异步事件忽略 `handled`，`commands` 照常应用。`process` 与 `on_event` 返回同一 output；异步结果带 `generation`，代不匹配丢弃。UTF-8 贯穿全部数据，结构带 `size/version`，禁止宿主指针。
