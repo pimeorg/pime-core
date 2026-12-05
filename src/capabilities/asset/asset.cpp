@@ -72,13 +72,15 @@ pime_status AssetService::read(uint64_t handle, uint32_t offset, uint32_t len,
     *out_len = take;
     if (take > cap) return PIME_BUFFER_TOO_SMALL;
     if (take && !out) return PIME_INVALID;
-    if (!asset->loaded) {
-        pime_status st = platform::read_file(asset->path, &asset->data);
-        if (st != PIME_OK) return st;
-        asset->loaded = true;
+    if (take == 0) return PIME_OK;
+    /* A read must not materialize the whole asset: a full pinyin dictionary
+     * is ~45 MB, and plugins ask for 4 KB blocks. Only `map` needs the full
+     * buffer; when it has already been loaded, serve the copy from memory. */
+    if (asset->loaded) {
+        std::memcpy(out, asset->data.data() + offset, take);
+        return PIME_OK;
     }
-    if (take) std::memcpy(out, asset->data.data() + offset, take);
-    return PIME_OK;
+    return platform::read_file_range(asset->path, offset, take, out);
 }
 
 pime_status AssetService::map(uint64_t handle, const void** ptr,

@@ -1,5 +1,15 @@
 # TASK
 
+## 本轮：asset.read 按范围读取（2026-12-05）
+
+环境：Windows 11 / pime-win + pime-public-plugin。全量拼音词表改为按需读取后，
+`asset.read` 仍会首次把整个 45 MB 文件读进 host 缓存，抵消插件的内存优化。
+
+- [x] `AssetService::read` 未 map 的资产直接 `read_file_range(offset, len)`，
+      不再 materialize 全文件；已 map 的资产仍从内存副本读取
+- [x] `map` 保持整块加载语义，供需要零拷贝指针的插件使用
+- [x] core 测试通过；宿主 headless 探针确认 47 MB 词表不再常驻 host
+
 - [x] 公共 C ABI：`include/pime/`（abi / hal / core / plugin / backend / version）
 - [x] util：状态、SemVer、base64、SHA-256、UTF-8、字符串
 - [x] codec：CBOR（确定长度 + canonical）、YAML 子集、清单、包、签名结构

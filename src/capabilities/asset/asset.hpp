@@ -14,8 +14,8 @@ namespace pime::cap {
 
 struct Asset {
     std::string path;      /* absolute path on disk */
-    uint64_t size = 0;     /* known at open; read straight from disk until loaded */
-    std::vector<uint8_t> data; /* materialized lazily by read()/map() */
+    uint64_t size = 0;     /* known at open; read() serves ranges straight from disk */
+    std::vector<uint8_t> data; /* materialized lazily by map() only */
     bool loaded = false;
 };
 
