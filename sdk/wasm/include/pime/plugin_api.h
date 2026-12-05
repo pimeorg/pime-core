@@ -135,6 +135,12 @@ pime_status pime_host_thread_info(uint32_t tid, uint8_t* out,
 pime_status pime_host_emit(uint64_t session_id, const uint8_t* out,
                                        uint32_t len);
 
+/* Dynamic guest memory. Returns a linear-memory offset (0 on failure) that
+ * the plugin reads and writes directly; free with pime_host_free. The core
+ * grows the linear memory as needed, up to the manifest memory_mb cap. */
+uint32_t pime_host_alloc(uint32_t size, uint32_t align);
+pime_status pime_host_free(uint32_t offset);
+
 #ifdef __cplusplus
 }
 #endif

@@ -60,10 +60,11 @@ output = { state_out, workspace_delta[], handled, commands[] }
 - 输入 buffer 在 `process` 返回后失效；需要保留就 `retain`，用完 `release`。
 - 输出 buffer 由 core 提供；插件不得保存裸指针。
 - WASM：core 写入插件导出的持久 scratch 区；scratch 按**最大可能帧长**声明（manifest `scratch_bytes`），core 只写 capacity，不按实际长度重分配。
+- WASM 没有固定 app heap：模块线性内存只含静态页。core 提供 `pime_host_alloc(size, align)` / `pime_host_free(offset)`，按需增长线性内存，上限为 manifest `limits.memory_mb`；core 搬运输入/输出帧也走同一分配器。插件的大表应通过该 API 动态申请，而不是预留静态 BSS。
 - Lua：`pime.buffer` userdata 由 core 池化分配，同样按最大帧长取槽。
 - 句柄是索引 + 代际；重复释放、跨代使用、长度越界一律拒绝。
 - PCM / Opus / 网络接口优先接收 buffer 句柄，避免复制。
-- 资产大文件用 `asset.open/read` 分段读取；`map` 零拷贝——native/Lua 返回 host 指针，WASM 把文件直接读入 guest 线性内存并返回 guest 地址（必须有 `asset.read` 能力，整块读取，受 `memory_mb` 堆容量约束）。
+- 资产大文件用 `asset.open/read` 分段读取；`map` 零拷贝——native/Lua 返回 host 指针，WASM 把文件直接读入按需增长的 guest 线性内存并返回 guest 地址（必须有 `asset.read` 能力，整块读取，计入 `memory_mb` 动态上限）。
 - workspace 值也用 buffer 句柄；跨插件键只读，写入自动加自身前缀。
 - 跨代句柄立即失效；插件不得跨 generation 缓存 buffer。
 

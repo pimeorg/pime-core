@@ -306,7 +306,7 @@ pime_status pime_core_permission(pime_core*, const char* capability,
 ### 4.3 平台生命周期
 
 - `pause`：停止音频采集/播放，暂停 timer 与 net 流；会话状态保留；`resume` 恢复并重连。暂停期间错过的 timer 不补发。
-- `memory_warning`：`warning` 淘汰未 pin 的 TTL 上下文、收缩池与缓存；`critical` 继续淘汰并停止空闲线程；仍不足则后续分配返回 `NO_MEMORY`。pinned 项不淘汰。`memory_budget_mb` 是 core 总预算；插件 `memory_mb` 是单插件沙箱上限，二者独立记账。线程栈、channel、shared_buffer 由 core 记账，计入 `memory_budget_mb`，不计入插件 `memory_mb`；插件可因此耗尽总预算，宿主可禁用插件。
+- `memory_warning`：`warning` 淘汰未 pin 的 TTL 上下文、收缩池与缓存；`critical` 继续淘汰并停止空闲线程；仍不足则后续分配返回 `NO_MEMORY`。pinned 项不淘汰。`memory_budget_mb` 是 core 总预算；插件 `memory_mb` 是单插件线性内存的动态增长上限（初始只有模块静态页，按 `pime_host_alloc` 需要增长），二者独立记账。线程栈、channel、shared_buffer 由 core 记账，计入 `memory_budget_mb`，不计入插件 `memory_mb`；插件可因此耗尽总预算，宿主可禁用插件。
 - `network_changed`：core 暂停/恢复 net 流，并向插件投递 `net.state` 事件；`metered` 下不自动重连大流量流。
 - `audio_focus` / `audio_route`：core 停止或恢复播放，并向插件投递 `audio.focus` / `audio.route` 事件。
 - `permission`：宿主授予/拒绝能力；拒绝后相关调用返回 `PIME_DENIED`，并向插件投递 `permission` 事件。未声明的能力仍默认拒绝；未知能力返回 `INVALID`，重复授予幂等。
@@ -440,7 +440,7 @@ Core 进程内单例；下列线程归 core，宿主只提供 owner 线程与音
 - 环形缓冲：HAL→core 采集环、core→HAL 播放环、网络收发环。有界；音频满丢最旧帧，网络满施加背压。
 - 所有权：生产者填充 → 消费者 retain → 最后一个 release 归池；句柄不得跨会话或跨代际。
 - 句柄是索引 + 代际，不是裸指针；重复释放、跨代使用、长度越界一律拒绝并上报。
-- 资产只读映射，不计入插件线性内存；WASM 按需分段读入 scratch。
+- 资产只读映射；WASM 按需分段读入 scratch，`map` 时读入按需增长的插件线性内存。
 - 跨沙箱：
   - native 插件：直接传句柄，零拷贝。
   - WASM：写入插件导出的持久 scratch 区；免分配，但仍有一次拷贝；插件返回前必须消费完。

@@ -35,7 +35,7 @@ constexpr uint32_t kMaxFrame = 16 * 1024 * 1024;
 
 std::once_flag g_once;
 extern NativeSymbol g_symbols[];
-constexpr uint32_t g_symbol_count = 36;
+constexpr uint32_t g_symbol_count = 38;
 
 }  // namespace
 
@@ -50,7 +50,7 @@ public:
           alias_(std::move(alias)),
           generation_(generation),
           max_frame_(max_frame ? max_frame : kMinimumOut),
-          heap_bytes_(heap_size(memory_mb)) {}
+          memory_mb_(memory_mb) {}
 
     ~WasmInstance() override { shutdown(); }
 
@@ -72,10 +72,19 @@ public:
                                     error, sizeof(error));
         if (!module_) return PIME_CORRUPT;
 
-        instance_ = wasm_runtime_instantiate(module_, 64 * 1024,
-                                             heap_bytes_, error,
+        /* No fixed app heap: plugins allocate from the linear memory grown on
+         * demand by pime_host_alloc (and the core uses the same allocator for
+         * frame buffers). The manifest memory_mb is the dynamic cap. */
+        instance_ = wasm_runtime_instantiate(module_, 64 * 1024, 0, error,
                                              sizeof(error));
         if (!instance_) {
+            wasm_runtime_unload(module_);
+            module_ = nullptr;
+            return PIME_CORRUPT;
+        }
+        if (!init_allocator()) {
+            wasm_runtime_deinstantiate(instance_);
+            instance_ = nullptr;
             wasm_runtime_unload(module_);
             module_ = nullptr;
             return PIME_CORRUPT;
@@ -99,8 +108,8 @@ public:
         scratch_cap_ = call_u32(func_scratch_cap_);
 
         out_cap_ = std::min(std::max(max_frame_, kMinimumOut), kMaxFrame);
-        out_offset_ = alloc_module(out_cap_);
-        out_len_offset_ = alloc_module(sizeof(uint32_t));
+        out_offset_ = guest_alloc(out_cap_, 8);
+        out_len_offset_ = guest_alloc(sizeof(uint32_t), 8);
         if (!out_offset_ || !out_len_offset_) return PIME_NO_MEMORY;
 
         const uint32_t config_offset =
@@ -150,6 +159,12 @@ public:
     }
 
     bool alive() const override { return instance_ != nullptr; }
+
+    /* Plugin-facing dynamic memory (pime_host_alloc/free). */
+    uint32_t host_alloc(uint32_t size, uint32_t align) {
+        return guest_alloc(size, align);
+    }
+    void host_free(uint32_t offset) { guest_free(offset); }
 
     /* ---- bridge helpers used by host imports --------------------------- */
 
@@ -261,15 +276,18 @@ public:
         }
         if (handle == 0 || asize == 0 || asize > 0xFFFFFFFFull)
             return fail(PIME_INVALID);
-        void* native = nullptr;
-        const uint64_t off = wasm_runtime_module_malloc(
-            instance_, static_cast<uint64_t>(asize), &native);
-        if (!off || !native) return fail(PIME_NO_MEMORY);
+        const uint32_t off = guest_alloc(static_cast<uint32_t>(asize), 8);
+        if (!off) return fail(PIME_NO_MEMORY);
+        void* native = wasm_runtime_addr_app_to_native(instance_, off);
+        if (!native) {
+            guest_free(off);
+            return fail(PIME_NO_MEMORY);
+        }
         uint32_t got = 0;
         st = bridge_->asset_stream(handle, native, static_cast<uint32_t>(asize),
                                    &got);
         if (st != PIME_OK || got != asize) {
-            wasm_runtime_module_free(instance_, off);
+            guest_free(off);
             return fail(st != PIME_OK ? st : PIME_IO);
         }
         Value response = Value::map_v();
@@ -300,7 +318,7 @@ private:
                     in_len);
                 in_offset = scratch_ptr_;
             } else {
-                in_offset = alloc_module(in_len);
+                in_offset = guest_alloc(in_len, 8);
                 if (!in_offset) return PIME_NO_MEMORY;
                 allocated = true;
                 std::memcpy(
@@ -320,9 +338,9 @@ private:
             if (needed > kMaxFrame) {
                 st = PIME_FULL;
             } else if (needed > out_cap_) {
-                wasm_runtime_module_free(instance_, out_offset_);
+                guest_free(static_cast<uint32_t>(out_offset_));
                 out_cap_ = needed;
-                out_offset_ = alloc_module(out_cap_);
+                out_offset_ = guest_alloc(out_cap_, 8);
                 if (!out_offset_) {
                     st = PIME_NO_MEMORY;
                 } else {
@@ -334,7 +352,7 @@ private:
             }
         }
 
-        if (allocated) wasm_runtime_module_free(instance_, in_offset);
+        if (allocated) guest_free(static_cast<uint32_t>(in_offset));
         if (st != PIME_OK) return st;
 
         const uint32_t length = out_len();
@@ -345,20 +363,118 @@ private:
         return PIME_OK;
     }
 
-    /* Heap never smaller than the historical 8 MB floor; honour the manifest
-     * budget so a plugin can map a large asset into its own linear memory. */
-    static uint32_t heap_size(uint32_t memory_mb) {
-        const uint32_t floor = 8u * 1024u * 1024u;
-        if (memory_mb == 0) return floor;
-        const uint64_t want =
-            static_cast<uint64_t>(memory_mb) * 1024u * 1024u;
-        return want > floor ? static_cast<uint32_t>(want) : floor;
+    /* ---- growable guest allocator ----------------------------------------
+     *
+     * The plugin owns its memory: it calls pime_host_alloc/free through the
+     * core, and the core uses the same allocator for frame buffers. The
+     * linear memory starts with only the module's static pages; pages are
+     * appended on demand (wasm_runtime_enlarge_memory) up to the plugin's
+     * declared memory_mb. No fixed app heap is reserved at instantiation. */
+    static uint32_t align_up(uint32_t value, uint32_t align) {
+        return (value + align - 1) & ~(align - 1);
     }
 
-    uint64_t alloc_module(uint32_t size) {
-        if (!instance_) return 0;
-        void* native = nullptr;
-        return wasm_runtime_module_malloc(instance_, size, &native);
+    bool init_allocator() {
+        wasm_memory_inst_t memory = wasm_runtime_get_default_memory(instance_);
+        if (!memory) return false;
+        page_bytes_ = static_cast<uint32_t>(
+            wasm_memory_get_bytes_per_page(memory));
+        if (page_bytes_ == 0) return false;
+        const uint64_t cur_pages = wasm_memory_get_cur_page_count(memory);
+        const uint64_t base = cur_pages * page_bytes_;
+        if (base > 0xFFFFFFFFull) return false;
+        heap_base_ = static_cast<uint32_t>(base);
+        heap_end_ = heap_base_;
+        memory_bytes_ = heap_base_;
+        const uint64_t max_pages = wasm_memory_get_max_page_count(memory);
+        uint64_t cap = heap_base_;
+        if (memory_mb_ > 0) {
+            cap += static_cast<uint64_t>(memory_mb_) * 1024u * 1024u;
+        }
+        if (max_pages > 0 && cap > max_pages * page_bytes_)
+            cap = max_pages * page_bytes_;
+        if (cap > 0xFFFFFFFFull) cap = 0xFFFFFFFFull;
+        heap_cap_ = static_cast<uint32_t>(cap);
+        heap_blocks_.clear();
+        return heap_cap_ > heap_base_;
+    }
+
+    bool grow_memory(uint32_t end) {
+        if (end <= memory_bytes_) return true;
+        if (end > heap_cap_ || page_bytes_ == 0) return false;
+        const uint64_t need = static_cast<uint64_t>(end) - memory_bytes_;
+        const uint64_t pages = (need + page_bytes_ - 1) / page_bytes_;
+        if (memory_bytes_ + pages * page_bytes_ > heap_cap_) return false;
+        if (!wasm_runtime_enlarge_memory(instance_, pages)) return false;
+        memory_bytes_ += static_cast<uint32_t>(pages * page_bytes_);
+        return true;
+    }
+
+    uint32_t guest_alloc(uint32_t size, uint32_t align) {
+        if (!instance_ || size == 0) return 0;
+        if (align < 8 || (align & (align - 1)) != 0) align = 8;
+        if (size > UINT32_MAX - align) return 0;
+        const uint32_t rounded = align_up(size, 8);
+
+        for (size_t i = 0; i < heap_blocks_.size(); ++i) {
+            HeapBlock block = heap_blocks_[i];
+            if (!block.free) continue;
+            const uint32_t start = align_up(block.offset, align);
+            if (start < block.offset) continue;
+            const uint32_t end = start + rounded;
+            if (end < start || end > block.offset + block.size) continue;
+
+            /* Replace the free block with the allocated slot plus any
+             * alignment prefix and tail that remain free. */
+            heap_blocks_.erase(heap_blocks_.begin() + i);
+            if (start > block.offset) {
+                heap_blocks_.push_back(
+                    HeapBlock{block.offset, start - block.offset, true});
+            }
+            heap_blocks_.push_back(HeapBlock{start, rounded, false});
+            if (end < block.offset + block.size) {
+                heap_blocks_.push_back(
+                    HeapBlock{end, block.offset + block.size - end, true});
+            }
+            return start;
+        }
+
+        const uint32_t start = align_up(heap_end_, align);
+        const uint32_t end = start + rounded;
+        if (end < start || !grow_memory(end)) return 0;
+        heap_blocks_.push_back(HeapBlock{start, rounded, false});
+        heap_end_ = end;
+        return start;
+    }
+
+    void guest_free(uint32_t offset) {
+        if (!offset || offset < heap_base_ || offset >= heap_end_) return;
+        for (size_t i = 0; i < heap_blocks_.size(); ++i) {
+            HeapBlock& block = heap_blocks_[i];
+            if (block.offset != offset || block.free) continue;
+            block.free = true;
+            /* Coalesce with the next block (vector may not be sorted after
+             * the split in guest_alloc; do a small find/merge pass). */
+            for (;;) {
+                bool merged = false;
+                for (size_t j = 0; j < heap_blocks_.size(); ++j) {
+                    HeapBlock& left = heap_blocks_[j];
+                    if (!left.free) continue;
+                    for (size_t k = 0; k < heap_blocks_.size(); ++k) {
+                        HeapBlock& right = heap_blocks_[k];
+                        if (j == k || !right.free) continue;
+                        if (left.offset + left.size != right.offset) continue;
+                        left.size += right.size;
+                        heap_blocks_.erase(heap_blocks_.begin() + k);
+                        merged = true;
+                        break;
+                    }
+                    if (merged) break;
+                }
+                if (!merged) break;
+            }
+            return;
+        }
     }
 
     uint32_t copy_in(const uint8_t* data, uint32_t len) {
@@ -368,11 +484,11 @@ private:
                         data, len);
             return static_cast<uint32_t>(scratch_ptr_);
         }
-        const uint64_t offset = alloc_module(len);
+        const uint32_t offset = guest_alloc(len, 8);
         if (!offset) return 0;
         std::memcpy(wasm_runtime_addr_app_to_native(instance_, offset), data,
                     len);
-        return static_cast<uint32_t>(offset);
+        return offset;
     }
 
     void set_out_len(uint32_t value) {
@@ -403,7 +519,19 @@ private:
     std::string alias_;
     uint64_t generation_ = 0;
     uint32_t max_frame_ = 0;
-    uint32_t heap_bytes_ = 8u * 1024u * 1024u;
+    uint32_t memory_mb_ = 0;
+
+    struct HeapBlock {
+        uint32_t offset;
+        uint32_t size;
+        bool free;
+    };
+    uint32_t heap_base_ = 0;
+    uint32_t heap_end_ = 0;
+    uint32_t heap_cap_ = 0;
+    uint32_t memory_bytes_ = 0;
+    uint32_t page_bytes_ = 0;
+    std::vector<HeapBlock> heap_blocks_;
 
     wasm_module_t module_ = nullptr;
     wasm_module_inst_t instance_ = nullptr;
@@ -892,6 +1020,18 @@ uint32_t h_emit(wasm_exec_env_t env, uint64_t session_id, const uint8_t* data,
     return self->emit(session_id, data, len);
 }
 
+uint32_t h_alloc(wasm_exec_env_t env, uint32_t size, uint32_t align) {
+    WasmInstance* self = own(env);
+    return self ? self->host_alloc(size, align) : 0;
+}
+
+uint32_t h_free(wasm_exec_env_t env, uint32_t offset) {
+    WasmInstance* self = own(env);
+    if (!self) return PIME_INVALID;
+    self->host_free(offset);
+    return PIME_OK;
+}
+
 /* ---- namespace tables ------------------------------------------------ */
 
 uint32_t h_workspace(wasm_exec_env_t env, const uint8_t* op, const uint8_t* in,
@@ -977,6 +1117,8 @@ NativeSymbol g_symbols[] = {
     {"pime_host_thread_join", (void*)h_thread_join, "(ii)i", nullptr},
     {"pime_host_thread_info", (void*)h_thread_info, "(i*i*)i", nullptr},
     {"pime_host_emit", (void*)h_emit, "(I*i)i", nullptr},
+    {"pime_host_alloc", (void*)h_alloc, "(ii)i", nullptr},
+    {"pime_host_free", (void*)h_free, "(i)i", nullptr},
 };
 
 }  // namespace

@@ -1,5 +1,18 @@
 # TASK
 
+## 本轮：插件动态内存（2026-12-05）
+
+环境：Windows 11 / pime-win。用户要求插件自管理内存：core 提供分配 API，
+插件按需申请/释放，不再由宿主预分配固定 WASM 堆。
+
+- [x] WASM 实例以 `heap_size=0` 启动，线性内存只含模块静态页
+- [x] per-instance growable allocator：按 `memory_mb` 上限调用
+      `wasm_runtime_enlarge_memory`，输入/输出帧和 asset.map 都走它
+- [x] 新增 host API `pime_host_alloc(size, align)` / `pime_host_free(offset)`
+      与 SDK 包装 `pimeplug::mem_alloc/free`
+- [x] WAMR 构建关闭 shrink / 打开 multi-module，避免把 max pages 固定为 1
+- [x] 真实引擎 21 插件链 private commit 287 MB → 48.7 MB，候选输出不变
+
 ## 本轮：asset.read 按范围读取（2026-12-05）
 
 环境：Windows 11 / pime-win + pime-public-plugin。全量拼音词表改为按需读取后，
