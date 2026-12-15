@@ -48,10 +48,10 @@ std::string PackageManager::hash_file(const std::string& path, uint64_t size,
             return it->second.sha256;
         }
     }
-    std::vector<uint8_t> data;
-    if (platform::read_file(path, &data) != PIME_OK) return std::string();
+    platform::MappedFile mf;
+    if (mf.open(path) != PIME_OK) return std::string();
     std::string sha =
-        crypto_hash::hex(crypto_hash::sha256(data.data(), data.size()));
+        crypto_hash::hex(crypto_hash::sha256(mf.data(), static_cast<size_t>(mf.size())));
     if (use_cache) {
         hash_cache_[key] = HashEntry{size, mtime, sha};
         hash_cache_dirty_ = true;
@@ -289,19 +289,24 @@ pime_status PackageManager::install(const std::string& source_dir,
         *out = std::move(package);
         return st;
     }
-    st = verify(package);
+    return install_scanned(source_dir, package, out);
+}
+
+pime_status PackageManager::install_scanned(const std::string& source_dir,
+                                            const codec::Package& package,
+                                            codec::Package* out) {
+    if (!out) return PIME_INVALID;
+    pime_status st = verify(package);
     if (st != PIME_OK) return st;
 
     const std::string target = install_path(package.manifest.id, package.manifest.version);
-    // A code hash recorded beside the installed directory lets a warm start
-    // skip re-hashing the installed copy (the source was just scanned), which
-    // is what made every engine start read the whole dictionary again.
     const std::string sidecar = target + ".codehash";
     if (platform::is_directory(target)) {
         std::string recorded;
         if (platform::read_text_file(sidecar, &recorded) == PIME_OK &&
             trim_line(recorded) == package.code_hash) {
-            *out = std::move(package);
+            *out = package;
+            out->dir = platform::path_absolute(target);
             return PIME_OK;
         }
         codec::Package existing;
@@ -309,7 +314,8 @@ pime_status PackageManager::install(const std::string& source_dir,
             if (existing.code_hash == package.code_hash) {
                 platform::write_file(sidecar, package.code_hash.data(),
                                      package.code_hash.size());
-                *out = std::move(package);
+                *out = package;
+                out->dir = platform::path_absolute(target);
                 return PIME_OK;
             }
         }
@@ -321,19 +327,14 @@ pime_status PackageManager::install(const std::string& source_dir,
     st = platform::create_directories(tmp);
     if (st != PIME_OK) return PIME_IO;
     for (const auto& file : package.files) {
-        std::vector<uint8_t> data;
-        st = platform::read_file(platform::path_join(source_dir, file.path), &data);
-        if (st != PIME_OK) {
-            platform::remove_tree(tmp);
-            return st;
-        }
+        const std::string src = platform::path_join(source_dir, file.path);
         const std::string dest = platform::path_join(tmp, file.path);
         const std::string parent = platform::path_parent(dest);
         if (platform::create_directories(parent) != PIME_OK) {
             platform::remove_tree(tmp);
             return PIME_IO;
         }
-        st = platform::write_file(dest, data.data(), data.size());
+        st = platform::copy_file(src, dest);
         if (st != PIME_OK) {
             platform::remove_tree(tmp);
             return st;
@@ -346,7 +347,8 @@ pime_status PackageManager::install(const std::string& source_dir,
     }
     platform::write_file(sidecar, package.code_hash.data(),
                          package.code_hash.size());
-    *out = std::move(package);
+    *out = package;
+    out->dir = platform::path_absolute(target);
     return PIME_OK;
 }
 

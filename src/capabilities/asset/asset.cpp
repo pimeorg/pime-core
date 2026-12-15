@@ -41,10 +41,24 @@ pime_status AssetService::open(const std::string& root, const std::string& path,
                                uint64_t* handle) {
     if (!handle || !is_safe_relative_path(path)) return PIME_INVALID;
     const std::string full = platform::path_join(root, path);
-    if (!platform::path_exists(full)) return PIME_NOT_FOUND;
+    if (!platform::path_exists(full) || platform::is_directory(full))
+        return PIME_NOT_FOUND;
+
     auto asset = std::make_shared<Asset>();
     asset->path = full;
-    asset->size = platform::file_size(full);
+    {
+        std::lock_guard<std::mutex> lock(map_mutex_);
+        auto it = mapped_by_path_.find(full);
+        if (it != mapped_by_path_.end()) asset->mapped = it->second.lock();
+        if (!asset->mapped) {
+            auto mf = std::make_shared<platform::MappedFile>();
+            if (mf->open(full) == PIME_OK) {
+                asset->mapped = mf;
+                mapped_by_path_[full] = mf;
+            }
+        }
+    }
+    asset->size = asset->mapped ? asset->mapped->size() : platform::file_size(full);
     *handle = assets_.insert(asset);
     return *handle ? PIME_OK : PIME_NO_MEMORY;
 }
@@ -64,8 +78,6 @@ pime_status AssetService::read(uint64_t handle, uint32_t offset, uint32_t len,
     auto asset = assets_.get(handle, nullptr);
     if (!asset) return PIME_STALE;
     if (offset > asset->size) return PIME_INVALID;
-    /* `len` is the caller's chunk size, not "everything up to EOF": large
-     * dictionaries are read in pieces because one host reply is capped. */
     const uint64_t remaining = asset->size - offset;
     const uint32_t take =
         remaining < len ? static_cast<uint32_t>(remaining) : len;
@@ -73,9 +85,10 @@ pime_status AssetService::read(uint64_t handle, uint32_t offset, uint32_t len,
     if (take > cap) return PIME_BUFFER_TOO_SMALL;
     if (take && !out) return PIME_INVALID;
     if (take == 0) return PIME_OK;
-    /* A read must not materialize the whole asset: a full pinyin dictionary
-     * is ~45 MB, and plugins ask for 4 KB blocks. Only `map` needs the full
-     * buffer; when it has already been loaded, serve the copy from memory. */
+    if (asset->mapped && asset->mapped->is_open()) {
+        std::memcpy(out, asset->mapped->data() + offset, take);
+        return PIME_OK;
+    }
     if (asset->loaded) {
         std::memcpy(out, asset->data.data() + offset, take);
         return PIME_OK;
@@ -88,6 +101,11 @@ pime_status AssetService::map(uint64_t handle, const void** ptr,
     if (!ptr || !size) return PIME_INVALID;
     auto asset = assets_.get(handle, nullptr);
     if (!asset) return PIME_STALE;
+    if (asset->mapped && asset->mapped->is_open()) {
+        *ptr = asset->mapped->data();
+        *size = static_cast<uint32_t>(asset->size);
+        return PIME_OK;
+    }
     if (!asset->loaded) {
         pime_status st = platform::read_file(asset->path, &asset->data);
         if (st != PIME_OK) return st;
@@ -107,6 +125,10 @@ pime_status AssetService::stream(uint64_t handle, void* dst, uint32_t cap,
     if (asset->size > cap) return PIME_BUFFER_TOO_SMALL;
     if (asset->size == 0) return PIME_OK;
     if (!dst) return PIME_INVALID;
+    if (asset->mapped && asset->mapped->is_open()) {
+        std::memcpy(dst, asset->mapped->data(), static_cast<size_t>(asset->size));
+        return PIME_OK;
+    }
     return platform::read_file_range(asset->path, 0, asset->size, dst);
 }
 

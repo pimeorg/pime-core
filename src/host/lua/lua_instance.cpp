@@ -252,11 +252,329 @@ private:
         self->instruction_budget_ -= kHookInstructions;
     }
 
+    static bool cbor_read_arg(const uint8_t** pp, const uint8_t* end,
+                              uint8_t info, uint64_t* out) {
+        if (info < 24) {
+            *out = info;
+            return true;
+        }
+        size_t n = 0;
+        if (info == 24) n = 1;
+        else if (info == 25) n = 2;
+        else if (info == 26) n = 4;
+        else if (info == 27) n = 8;
+        else return false;
+        if (static_cast<size_t>(end - *pp) < n) return false;
+        uint64_t v = 0;
+        for (size_t i = 0; i < n; ++i) v = (v << 8) | (*pp)[i];
+        *pp += n;
+        *out = v;
+        return true;
+    }
+
+    static bool cbor_skip_item(const uint8_t** pp, const uint8_t* end,
+                               int depth) {
+        if (depth > 64 || *pp >= end) return false;
+        const uint8_t initial = *(*pp)++;
+        const uint8_t major = initial >> 5;
+        const uint8_t info = initial & 0x1F;
+        if (major == 7) {
+            if (info == 20 || info == 21 || info == 22) return true;
+            const size_t n = (info == 25) ? 2 : ((info == 26) ? 4 : ((info == 27) ? 8 : 0));
+            if (!n || static_cast<size_t>(end - *pp) < n) return false;
+            *pp += n;
+            return true;
+        }
+        uint64_t arg = 0;
+        if (!cbor_read_arg(pp, end, info, &arg)) return false;
+        if (major == 0 || major == 1) return true;
+        if (major == 2 || major == 3) {
+            if (arg > static_cast<uint64_t>(end - *pp)) return false;
+            *pp += static_cast<size_t>(arg);
+            return true;
+        }
+        if (major == 4) {
+            for (uint64_t i = 0; i < arg; ++i)
+                if (!cbor_skip_item(pp, end, depth + 1)) return false;
+            return true;
+        }
+        if (major == 5) {
+            for (uint64_t i = 0; i < arg * 2; ++i)
+                if (!cbor_skip_item(pp, end, depth + 1)) return false;
+            return true;
+        }
+        if (major == 6) return cbor_skip_item(pp, end, depth + 1);
+        return false;
+    }
+
+    static bool cbor_push_lua(lua_State* L, const uint8_t** pp,
+                              const uint8_t* end, int depth,
+                              LuaInstance* root_owner = nullptr) {
+        if (depth > 64 || *pp >= end) return false;
+        const uint8_t initial = *(*pp)++;
+        const uint8_t major = initial >> 5;
+        const uint8_t info = initial & 0x1F;
+        if (major == 7) {
+            if (info == 20) { lua_pushboolean(L, 0); return true; }
+            if (info == 21) { lua_pushboolean(L, 1); return true; }
+            if (info == 22) { lua_pushnil(L); return true; }
+            if (info == 25) {
+                if (end - *pp < 2) return false;
+                uint16_t half = static_cast<uint16_t>((*pp)[0] << 8) | (*pp)[1];
+                *pp += 2;
+                const int exp = (half >> 10) & 0x1F;
+                const int mant = half & 0x3FF;
+                double val = (exp == 0) ? mant * 5.960464477539063e-8
+                           : (exp == 31) ? (mant ? NAN : INFINITY)
+                           : (mant + 1024) * std::ldexp(1.0, exp - 25);
+                lua_pushnumber(L, val);
+                return true;
+            }
+            if (info == 26) {
+                if (end - *pp < 4) return false;
+                uint32_t bits = (uint32_t((*pp)[0]) << 24) |
+                                (uint32_t((*pp)[1]) << 16) |
+                                (uint32_t((*pp)[2]) << 8) | (*pp)[3];
+                *pp += 4;
+                float f = 0.0f;
+                std::memcpy(&f, &bits, sizeof(f));
+                lua_pushnumber(L, f);
+                return true;
+            }
+            if (info == 27) {
+                if (end - *pp < 8) return false;
+                uint64_t bits = 0;
+                for (int i = 0; i < 8; ++i) bits = (bits << 8) | (*pp)[i];
+                *pp += 8;
+                double d = 0.0;
+                std::memcpy(&d, &bits, sizeof(d));
+                lua_pushnumber(L, d);
+                return true;
+            }
+            return false;
+        }
+        uint64_t arg = 0;
+        if (!cbor_read_arg(pp, end, info, &arg)) return false;
+        switch (major) {
+            case 0:
+                lua_pushinteger(L, static_cast<lua_Integer>(arg));
+                return true;
+            case 1:
+                lua_pushinteger(
+                    L, static_cast<lua_Integer>(-1 - static_cast<int64_t>(arg)));
+                return true;
+            case 2:
+            case 3:
+                if (arg > static_cast<uint64_t>(end - *pp)) return false;
+                lua_pushlstring(L, reinterpret_cast<const char*>(*pp),
+                                static_cast<size_t>(arg));
+                *pp += static_cast<size_t>(arg);
+                return true;
+            case 4: {
+                if (arg > 16u * 1024u * 1024u || !lua_checkstack(L, 8))
+                    return false;
+                lua_createtable(L, static_cast<int>(arg), 0);
+                for (uint64_t i = 0; i < arg; ++i) {
+                    if (!cbor_push_lua(L, pp, end, depth + 1)) {
+                        lua_pop(L, 1);
+                        return false;
+                    }
+                    lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
+                }
+                return true;
+            }
+            case 5: {
+                if (arg > 16u * 1024u * 1024u || !lua_checkstack(L, 8))
+                    return false;
+                lua_createtable(L, 0, static_cast<int>(arg));
+                for (uint64_t i = 0; i < arg; ++i) {
+                    if (root_owner && depth == 0 && end - *pp >= 10 &&
+                        (*pp)[0] == 0x69 &&
+                        std::memcmp(*pp + 1, "workspace", 9) == 0) {
+                        *pp += 10;
+                        const uint8_t* ws_start = *pp;
+                        if (!cbor_skip_item(pp, end, depth + 1)) {
+                            lua_pop(L, 1);
+                            return false;
+                        }
+                        root_owner->ws_slice_start_ = ws_start;
+                        root_owner->ws_slice_end_ = *pp;
+                        continue;
+                    }
+                    if (!cbor_push_lua(L, pp, end, depth + 1)) {
+                        lua_pop(L, 1);
+                        return false;
+                    }
+                    if (!cbor_push_lua(L, pp, end, depth + 1)) {
+                        lua_pop(L, 2);
+                        return false;
+                    }
+                    lua_rawset(L, -3);
+                }
+                if (root_owner && depth == 0 && root_owner->ws_slice_start_) {
+                    lua_createtable(L, 0, 1);
+                    lua_pushcfunction(L, &LuaInstance::lazy_input_index);
+                    lua_setfield(L, -2, "__index");
+                    lua_setmetatable(L, -2);
+                }
+                return true;
+            }
+            case 6:
+                return cbor_push_lua(L, pp, end, depth + 1);
+            default:
+                return false;
+        }
+    }
+
+    static int lazy_input_index(lua_State* L) {
+        size_t klen = 0;
+        const char* k = lua_tolstring(L, 2, &klen);
+        if (!k || klen != 9 || std::memcmp(k, "workspace", 9) != 0) {
+            lua_pushnil(L);
+            return 1;
+        }
+        LuaInstance* self = self_of(L);
+        if (!self || !self->ws_slice_start_) {
+            lua_newtable(L);
+            return 1;
+        }
+        const uint8_t* p = self->ws_slice_start_;
+        const uint8_t* e = self->ws_slice_end_;
+        self->ws_slice_start_ = nullptr;
+        self->ws_slice_end_ = nullptr;
+        if (!cbor_push_lua(L, &p, e, 1) || p != e) {
+            lua_newtable(L);
+        }
+        lua_pushvalue(L, 2);
+        lua_pushvalue(L, -2);
+        lua_rawset(L, 1);
+        return 1;
+    }
+
+    static void cbor_write_head(std::vector<uint8_t>* out, uint8_t major,
+                                uint64_t value) {
+        const uint8_t m = static_cast<uint8_t>(major << 5);
+        if (value < 24) {
+            out->push_back(static_cast<uint8_t>(m | value));
+        } else if (value < 0x100) {
+            out->push_back(static_cast<uint8_t>(m | 24));
+            out->push_back(static_cast<uint8_t>(value));
+        } else if (value < 0x10000) {
+            out->push_back(static_cast<uint8_t>(m | 25));
+            out->push_back(static_cast<uint8_t>(value >> 8));
+            out->push_back(static_cast<uint8_t>(value));
+        } else if (value < 0x100000000ull) {
+            out->push_back(static_cast<uint8_t>(m | 26));
+            for (int i = 3; i >= 0; --i)
+                out->push_back(static_cast<uint8_t>(value >> (i * 8)));
+        } else {
+            out->push_back(static_cast<uint8_t>(m | 27));
+            for (int i = 7; i >= 0; --i)
+                out->push_back(static_cast<uint8_t>(value >> (i * 8)));
+        }
+    }
+
+    static void lua_encode_cbor(lua_State* L, int index,
+                                std::vector<uint8_t>* out, int depth) {
+        if (depth > 64) {
+            out->push_back(0xF6);
+            return;
+        }
+        index = lua_absindex(L, index);
+        switch (lua_type(L, index)) {
+            case LUA_TNIL:
+            case LUA_TNONE:
+                out->push_back(0xF6);
+                return;
+            case LUA_TBOOLEAN:
+                out->push_back(lua_toboolean(L, index) ? 0xF5 : 0xF4);
+                return;
+            case LUA_TNUMBER: {
+                if (lua_isinteger(L, index)) {
+                    const lua_Integer v = lua_tointeger(L, index);
+                    if (v < 0)
+                        cbor_write_head(out, 1, static_cast<uint64_t>(-1 - v));
+                    else
+                        cbor_write_head(out, 0, static_cast<uint64_t>(v));
+                } else {
+                    out->push_back(0xFB);
+                    const double d = lua_tonumber(L, index);
+                    uint64_t bits = 0;
+                    std::memcpy(&bits, &d, sizeof(bits));
+                    for (int i = 7; i >= 0; --i)
+                        out->push_back(static_cast<uint8_t>(bits >> (i * 8)));
+                }
+                return;
+            }
+            case LUA_TSTRING: {
+                size_t len = 0;
+                const char* data = lua_tolstring(L, index, &len);
+                cbor_write_head(out, 2, len);
+                if (len) {
+                    const size_t off = out->size();
+                    out->resize(off + len);
+                    std::memcpy(out->data() + off, data, len);
+                }
+                return;
+            }
+            case LUA_TTABLE: {
+                if (!lua_checkstack(L, 6)) {
+                    out->push_back(0xF6);
+                    return;
+                }
+                const lua_Unsigned length = lua_rawlen(L, index);
+                bool array = length > 0;
+                size_t count = 0;
+                lua_pushnil(L);
+                while (lua_next(L, index)) {
+                    ++count;
+                    if (lua_type(L, -2) != LUA_TNUMBER) array = false;
+                    lua_pop(L, 1);
+                }
+                if (array && count == length) {
+                    cbor_write_head(out, 4, length);
+                    for (lua_Unsigned i = 1; i <= length; ++i) {
+                        lua_rawgeti(L, index, static_cast<lua_Integer>(i));
+                        lua_encode_cbor(L, -1, out, depth + 1);
+                        lua_pop(L, 1);
+                    }
+                    return;
+                }
+                cbor_write_head(out, 5, count);
+                lua_pushnil(L);
+                while (lua_next(L, index)) {
+                    if (lua_type(L, -2) == LUA_TSTRING) {
+                        size_t klen = 0;
+                        const char* k = lua_tolstring(L, -2, &klen);
+                        cbor_write_head(out, 3, klen);
+                        if (klen) {
+                            const size_t off = out->size();
+                            out->resize(off + klen);
+                            std::memcpy(out->data() + off, k, klen);
+                        }
+                    } else {
+                        const std::string k = to_string(L, -2);
+                        cbor_write_head(out, 3, k.size());
+                        if (!k.empty()) {
+                            const size_t off = out->size();
+                            out->resize(off + k.size());
+                            std::memcpy(out->data() + off, k.data(), k.size());
+                        }
+                    }
+                    lua_encode_cbor(L, -1, out, depth + 1);
+                    lua_pop(L, 1);
+                }
+                return;
+            }
+            default:
+                out->push_back(0xF6);
+                return;
+        }
+    }
+
     pime_status call_output(const char* name, const uint8_t* in,
                             uint32_t in_len, std::vector<uint8_t>* out) {
         if (!state_) return PIME_CLOSED;
-        Value input;
-        if (codec::decode(in, in_len, &input) != PIME_OK) return PIME_CORRUPT;
         lua_getglobal(state_, "pime");
         if (!lua_istable(state_, -1)) {
             lua_pop(state_, 1);
@@ -268,16 +586,28 @@ private:
             return PIME_UNSUPPORTED;
         }
         lua_remove(state_, -2);
-        push_value(state_, input);
-        if (!protected_call(1, 1)) return PIME_CORRUPT;
+        ws_slice_start_ = nullptr;
+        ws_slice_end_ = nullptr;
+        const uint8_t* p = in;
+        const uint8_t* end = in ? (in + in_len) : nullptr;
+        if (!p || !cbor_push_lua(state_, &p, end, 0, this) || p != end) {
+            ws_slice_start_ = nullptr;
+            ws_slice_end_ = nullptr;
+            lua_pop(state_, 1);
+            return PIME_CORRUPT;
+        }
+        const bool ok = protected_call(1, 1);
+        ws_slice_start_ = nullptr;
+        ws_slice_end_ = nullptr;
+        if (!ok) return PIME_CORRUPT;
         if (!lua_istable(state_, -1)) {
             lua_pop(state_, 1);
             return PIME_CORRUPT;
         }
-        const Value output = to_value(state_, -1);
-        lua_pop(state_, 1);
         out->clear();
-        codec::encode(output, out);
+        out->reserve(128);
+        lua_encode_cbor(state_, -1, out, 0);
+        lua_pop(state_, 1);
         return PIME_OK;
     }
 
@@ -499,6 +829,8 @@ private:
     uint64_t session_id_ = 0;
     bool secure_ = false;
     uint32_t host_caps_ = 0;
+    const uint8_t* ws_slice_start_ = nullptr;
+    const uint8_t* ws_slice_end_ = nullptr;
 };
 
 }  // namespace

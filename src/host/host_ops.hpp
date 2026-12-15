@@ -155,6 +155,19 @@ public:
         (void)out_len;
         return PIME_UNSUPPORTED;
     }
+    virtual pime_status asset_read(const HostCallContext& context,
+                                   uint64_t handle, uint32_t offset,
+                                   uint32_t len, void* dst, uint32_t cap,
+                                   uint32_t* out_len) {
+        (void)context;
+        (void)handle;
+        (void)offset;
+        (void)len;
+        (void)dst;
+        (void)cap;
+        (void)out_len;
+        return PIME_UNSUPPORTED;
+    }
 };
 
 }  // namespace pime::host

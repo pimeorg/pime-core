@@ -66,6 +66,8 @@ struct Session {
     uint64_t id = 0;
     uint32_t flags = 0;
     codec::Value context = codec::Value::map_v();
+    std::vector<uint8_t> context_wire;
+    bool context_dirty = true;
     std::string app_id;
     uint32_t field_type = PIME_FIELD_UNKNOWN;
     uint32_t input_type = PIME_INPUT_OTHER;
@@ -98,6 +100,8 @@ struct ChainItem {
     codec::Manifest manifest;
     cap::PluginCapContext caps;
     std::unique_ptr<host::PluginInstance> instance;
+    std::vector<uint8_t> config_wire;
+    std::vector<uint8_t> plugin_wire;
     bool enabled = true;
 };
 
@@ -240,6 +244,10 @@ public:
     pime_status asset_size(uint64_t handle, uint32_t* size) override;
     pime_status asset_stream(uint64_t handle, void* dst, uint32_t cap,
                              uint32_t* out_len) override;
+    pime_status asset_read(const host::HostCallContext& context,
+                           uint64_t handle, uint32_t offset, uint32_t len,
+                           void* dst, uint32_t cap,
+                           uint32_t* out_len) override;
 
     void pump();
 
@@ -256,7 +264,7 @@ private:
                           bool* handled, std::vector<codec::Value>* commands,
                           int depth = 0);
     pime_status ingest_output(Session* session, const ChainItem& item,
-                              const codec::Value& output,
+                              codec::Value& output,
                               cap::Workspace* workspace, bool* handled,
                               std::vector<codec::Value>* commands);
     pime_status apply_commands(Session* session,

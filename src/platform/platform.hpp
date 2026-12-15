@@ -60,6 +60,27 @@ std::string path_filename(const std::string& path);
 std::string path_absolute(const std::string& path);
 std::string current_directory();
 
+/* read-only memory-mapped file */
+class MappedFile {
+public:
+    MappedFile() = default;
+    ~MappedFile();
+    MappedFile(const MappedFile&) = delete;
+    MappedFile& operator=(const MappedFile&) = delete;
+
+    pime_status open(const std::string& path);
+    void close();
+    const uint8_t* data() const { return data_; }
+    uint64_t size() const { return size_; }
+    bool is_open() const { return open_; }
+
+private:
+    const uint8_t* data_ = nullptr;
+    uint64_t size_ = 0;
+    bool open_ = false;
+    std::vector<uint8_t> fallback_;
+};
+
 /* dynamic library */
 class Library {
 public:

@@ -58,21 +58,60 @@ std::vector<uint8_t> bytes_field(const Value& map, const char* key) {
     return std::vector<uint8_t>(view.begin(), view.end());
 }
 
-/* Frame assembly: the workspace is encoded once per commit and spliced into
- * every plugin's frame. Rebuilding a Value map (and deep-copying a 640-item
- * candidate array) for every plugin was pure overhead. */
-void append_field(std::vector<uint8_t>* out, const char* key,
+/* Frame assembly: the workspace, config, and context are encoded once and
+ * spliced into every plugin's frame without constructing temporary Values. */
+void append_key(std::vector<uint8_t>* out, std::string_view key) {
+    const size_t n = key.size();
+    if (n < 24) {
+        out->push_back(static_cast<uint8_t>(0x60 | n));
+    } else {
+        out->push_back(0x78);
+        out->push_back(static_cast<uint8_t>(n));
+    }
+    const size_t off = out->size();
+    out->resize(off + n);
+    if (n) std::memcpy(out->data() + off, key.data(), n);
+}
+
+void append_text_field(std::vector<uint8_t>* out, std::string_view key,
+                       std::string_view text) {
+    append_key(out, key);
+    const size_t n = text.size();
+    if (n < 24) {
+        out->push_back(static_cast<uint8_t>(0x60 | n));
+    } else if (n < 0x100) {
+        out->push_back(0x78);
+        out->push_back(static_cast<uint8_t>(n));
+    } else if (n < 0x10000) {
+        out->push_back(0x79);
+        out->push_back(static_cast<uint8_t>(n >> 8));
+        out->push_back(static_cast<uint8_t>(n));
+    } else {
+        codec::encode_append(Value::text_v(text), out);
+        return;
+    }
+    if (n) {
+        const size_t off = out->size();
+        out->resize(off + n);
+        std::memcpy(out->data() + off, text.data(), n);
+    }
+}
+
+void append_field(std::vector<uint8_t>* out, std::string_view key,
                   const Value& value) {
-    codec::encode_append(Value::text_v(key), out);
+    append_key(out, key);
     codec::encode_append(value, out);
 }
 
-void append_raw_field(std::vector<uint8_t>* out, const char* key,
+void append_raw_field(std::vector<uint8_t>* out, std::string_view key,
                       const std::vector<uint8_t>& raw) {
-    codec::encode_append(Value::text_v(key), out);
-    out->insert(out->end(), raw.begin(), raw.end());
+    append_key(out, key);
+    if (!raw.empty()) {
+        const size_t off = out->size();
+        out->resize(off + raw.size());
+        std::memcpy(out->data() + off, raw.data(), raw.size());
+    }
 }
-
 uint32_t level_from_value(const Value& request) {
     uint64_t level = uint_field(request, "level", PIME_LOG_INFO);
     if (level > PIME_LOG_TRACE) level = PIME_LOG_TRACE;
@@ -268,7 +307,6 @@ phl::ContextCache* Core::ctx_cache(uint64_t session_id) {
     contexts_[session_id] = std::move(cache);
     return raw;
 }
-
 pime_status Core::run_event(Session* session, const codec::Value& event,
                             bool* handled, std::vector<Value>* commands,
                             int depth) {
@@ -277,27 +315,30 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
     Generation* generation = active_gen();
     if (!generation) return PIME_NOT_FOUND;
 
-    const bool is_key_event =
-        event.is_map() && event.has("type") &&
-        string_field(event, "type") == "key";
-    /* A plugin may ask the core to commit the current composition before this
-     * key is processed (`precommit`). The probe pass mutates plugin state, so
-     * snapshot it and replay the key after a synthetic Space commit. */
-    const std::string key_text =
-        is_key_event ? string_field(event, "text") : std::string();
+    std::string_view ev_type;
+    if (event.is_map()) {
+        if (const Value* tv = event.find("type"); is_string(tv))
+            ev_type = tv->as_text();
+    }
+    const bool is_key_event = (ev_type == "key");
+    const std::string_view key_text =
+        is_key_event && is_string(event.find("text"))
+            ? event.find("text")->as_text()
+            : std::string_view{};
     bool maybe_precommit = false;
+    bool plain_alpha_key = false;
     if (is_key_event && key_text.size() == 1) {
         const unsigned char c = static_cast<unsigned char>(key_text[0]);
+        const bool is_alpha =
+            (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
         maybe_precommit =
-            c > 0x20 && c < 0x7F &&
-            !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-              (c >= '0' && c <= '9'));
+            c > 0x20 && c < 0x7F && !(is_alpha || (c >= '0' && c <= '9'));
+        plain_alpha_key = is_alpha && uint_field(event, "modifiers") == 0;
     }
-    const bool is_candidate_event =
-        event.is_map() && event.has("type") &&
-        string_field(event, "type") == "candidate";
+    const bool is_candidate_event = (ev_type == "candidate");
     const bool maybe_partial =
-        !session->composition.empty() && (is_key_event || is_candidate_event);
+        !session->composition.empty() &&
+        (is_candidate_event || (is_key_event && !plain_alpha_key));
     std::map<std::string, Value> state_snapshot;
     std::map<std::string, uint32_t> schema_snapshot;
     if (depth == 0 && (maybe_precommit || maybe_partial)) {
@@ -310,17 +351,28 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
     cap::Workspace* previous_workspace = active_workspace_;
     active_workspace_ = &workspace;
 
-    /* The app-restricted variant of a context event costs one encode per run,
-     * not one per plugin. */
-    const bool strips_app =
-        event.is_map() && event.has("type") &&
-        string_field(event, "type") == "context";
+    const bool strips_app = (ev_type == "context");
     const Value stripped_event = strips_app ? without_key(event, "app_id") : Value();
     std::vector<uint8_t> event_wire;
     std::vector<uint8_t> stripped_wire;
     codec::encode(event, &event_wire);
     std::vector<uint8_t> workspace_wire;
     workspace.encode_snapshot(&workspace_wire);
+
+    if (session->context_dirty || session->context_wire.empty()) {
+        codec::encode(session->context, &session->context_wire);
+        session->context_dirty = false;
+    }
+
+    const Value empty_state = make_map();
+    const Value secure_value = Value::boolean_v(session->secure);
+    const Value session_value = Value::uint_v(session->id);
+    const Value host_caps_value = Value::uint_v(session->host_caps);
+    const Value generation_value = Value::uint_v(generation->id);
+
+    std::vector<uint8_t> input;
+    std::vector<uint8_t> output;
+    input.reserve(workspace_wire.size() + 512);
 
     pime_status result = PIME_OK;
     for (auto& item : generation->chain) {
@@ -333,10 +385,6 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
             session->state_schema.erase(item.alias);
         }
 
-#ifdef PIME_PROFILE_TIMING
-        using ProfileClock = std::chrono::steady_clock;
-        const auto profile_t0 = ProfileClock::now();
-#endif
         const bool strip_app =
             strips_app && !permission_.app_allowed(item.alias);
         if (strip_app && stripped_wire.empty())
@@ -344,39 +392,41 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
         const std::vector<uint8_t>& ev_wire =
             strip_app ? stripped_wire : event_wire;
         auto state = session->state.find(item.alias);
-        const Value empty_state = make_map();
         const Value& state_value =
             state != session->state.end() ? state->second : empty_state;
-        const Value config_value = generation->config.for_plugin(item.alias);
-        const Value plugin_value = text_value(item.alias);
-        const Value secure_value = Value::boolean_v(session->secure);
-        const Value session_value = Value::uint_v(session->id);
-        const Value host_caps_value = Value::uint_v(session->host_caps);
-        const Value generation_value = Value::uint_v(generation->id);
-#ifdef PIME_PROFILE_TIMING
-        const auto profile_t1 = ProfileClock::now();
-#endif
 
-        std::vector<uint8_t> input;
-        input.reserve(workspace_wire.size() + 512);
+        input.clear();
+        if (input.capacity() < workspace_wire.size() + 512)
+            input.reserve(workspace_wire.size() + 512);
         input.push_back(0xAC); /* map(12) */
         append_raw_field(&input, "event", ev_wire);
-        append_field(&input, "state", state_value);
-        append_field(&input, "config", config_value);
+        if (state_value.is_map() && state_value.map.empty()) {
+            append_key(&input, "state");
+            input.push_back(0xA0);
+        } else {
+            append_field(&input, "state", state_value);
+        }
+        if (!item.config_wire.empty()) {
+            append_raw_field(&input, "config", item.config_wire);
+        } else {
+            append_field(&input, "config",
+                         generation->config.for_plugin(item.alias));
+        }
         append_raw_field(&input, "workspace", workspace_wire);
-        append_field(&input, "context", session->context);
+        append_raw_field(&input, "context", session->context_wire);
         append_field(&input, "secure", secure_value);
         append_field(&input, "session", session_value);
         append_field(&input, "host_caps", host_caps_value);
         append_field(&input, "generation", generation_value);
-        append_field(&input, "plugin", plugin_value);
-        append_field(&input, "composition",
-                     text_value(session->composition));
-        append_field(&input, "strip", text_value(session->strip));
-#ifdef PIME_PROFILE_TIMING
-        const auto profile_t2 = ProfileClock::now();
-#endif
-        std::vector<uint8_t> output;
+        if (!item.plugin_wire.empty()) {
+            append_raw_field(&input, "plugin", item.plugin_wire);
+        } else {
+            append_text_field(&input, "plugin", item.alias);
+        }
+        append_text_field(&input, "composition", session->composition);
+        append_text_field(&input, "strip", session->strip);
+
+        output.clear();
         item.instance->set_session(session->id, session->secure,
                                    session->host_caps);
         pime_status status = item.instance->process(
@@ -385,9 +435,6 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
             result = status;
             break;
         }
-#ifdef PIME_PROFILE_TIMING
-        const auto profile_t3 = ProfileClock::now();
-#endif
         Value decoded;
         status = codec::decode(output.data(), output.size(), &decoded);
         if (status != PIME_OK || !decoded.is_map()) {
@@ -400,28 +447,6 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
             result = status;
             break;
         }
-#ifdef PIME_PROFILE_TIMING
-        const auto profile_t4 = ProfileClock::now();
-        {
-            auto us = [](ProfileClock::duration d) {
-                return static_cast<int64_t>(
-                    std::chrono::duration_cast<std::chrono::microseconds>(d)
-                        .count());
-            };
-            char line[256];
-            std::snprintf(
-                line, sizeof(line),
-                "%s frame=%zu out=%zu snap=%lld enc=%lld call=%lld "
-                "dec_ing=%lld total=%lld",
-                item.alias.c_str(), input.size(), output.size(),
-                static_cast<long long>(us(profile_t1 - profile_t0)),
-                static_cast<long long>(us(profile_t2 - profile_t1)),
-                static_cast<long long>(us(profile_t3 - profile_t2)),
-                static_cast<long long>(us(profile_t4 - profile_t3)),
-                static_cast<long long>(us(profile_t4 - profile_t0)));
-            log_.write(PIME_LOG_INFO, "core", "profile", line);
-        }
-#endif
         if (workspace.has_staged()) {
             workspace.commit();
             workspace.encode_snapshot(&workspace_wire);
@@ -496,17 +521,20 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
 }
 
 pime_status Core::ingest_output(Session* session, const ChainItem& item,
-                                const codec::Value& output,
+                                codec::Value& output,
                                 cap::Workspace* workspace, bool* handled,
                                 std::vector<Value>* commands) {
-    if (const Value* state = output.find("state")) {
-        std::vector<uint8_t> encoded;
-        codec::encode(*state, &encoded);
+    if (Value* state = output.find("state")) {
         const uint64_t limit =
             static_cast<uint64_t>(item.caps.limits.state_kb) * 1024ull;
-        if (encoded.size() > limit) return PIME_FULL;
-        session->state[item.alias] = *state;
-        session->state_schema[item.alias] = item.caps.state_schema;
+        if (codec::encoded_size(*state) > limit) return PIME_FULL;
+        if (state->is_map() && state->map.empty()) {
+            session->state.erase(item.alias);
+            session->state_schema.erase(item.alias);
+        } else {
+            session->state[item.alias] = std::move(*state);
+            session->state_schema[item.alias] = item.caps.state_schema;
+        }
     }
     if (workspace) {
         if (const Value* writes = output.find("workspace")) {
@@ -526,9 +554,10 @@ pime_status Core::ingest_output(Session* session, const ChainItem& item,
             if (value->as_bool()) *handled = true;
     }
     if (commands) {
-        if (const Value* value = output.find("commands")) {
+        if (Value* value = output.find("commands")) {
             if (value->is_array()) {
-                for (const auto& command : value->array) commands->push_back(command);
+                for (auto& command : value->array)
+                    commands->push_back(std::move(command));
             }
         }
     }
@@ -946,6 +975,7 @@ pime_status Core::surrounding(Session* session, const pime_text& before,
                              Value::text_v(session->surrounding_before));
         session->context.set("surrounding_after",
                              Value::text_v(session->surrounding_after));
+        session->context_dirty = true;
     }
     std::vector<Value> commands;
     return run_event(session, value, nullptr, &commands);
@@ -964,6 +994,7 @@ pime_status Core::surrounding_hint(Session* session, const pime_text& before,
                              Value::text_v(session->surrounding_before));
         session->context.set("surrounding_after",
                              Value::text_v(session->surrounding_after));
+        session->context_dirty = true;
     }
     return PIME_OK;
 }
@@ -1003,12 +1034,14 @@ pime_status Core::context(Session* session, const pime_context& context) {
     }
 
     session->context = value;
+    session->context_dirty = true;
     std::vector<Value> commands;
     return run_event(session, value, nullptr, &commands);
 }
 
 pime_status Core::candidate_budget(Session* session, uint32_t budget) {
     if (!session) return PIME_INVALID;
+    if (session->candidate_budget == budget) return PIME_OK;
     session->candidate_budget = budget;
     if (budget > 0) {
         session->context.set("max_candidates", Value::uint_v(budget));
@@ -1022,6 +1055,7 @@ pime_status Core::candidate_budget(Session* session, uint32_t budget) {
                 ++it;
         }
     }
+    session->context_dirty = true;
     return PIME_OK;
 }
 

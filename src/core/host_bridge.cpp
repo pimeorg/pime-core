@@ -205,6 +205,14 @@ pime_status Core::asset_stream(uint64_t handle, void* dst, uint32_t cap,
     return assets_.stream(handle, dst, cap, out_len);
 }
 
+pime_status Core::asset_read(const host::HostCallContext& context,
+                             uint64_t handle, uint32_t offset, uint32_t len,
+                             void* dst, uint32_t cap, uint32_t* out_len) {
+    if (!context.caps || !out_len) return PIME_INVALID;
+    if (!permission_.allowed(context.alias, "asset.read")) return PIME_DENIED;
+    if (len == 0 || len > 4u * 1024u * 1024u) return PIME_INVALID;
+    return assets_.read(handle, offset, len, dst, cap, out_len);
+}
 pime_status Core::invoke(const host::HostCallContext& context,
                          host::HostKind kind, uint8_t op, const uint8_t* in,
                          uint32_t in_len, std::vector<uint8_t>* out) {

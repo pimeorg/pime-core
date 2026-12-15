@@ -72,7 +72,7 @@ pime_status decode(const uint8_t* data, size_t len, Value* out);
 pime_status decode(std::string_view data, Value* out);
 
 void encode(const Value& value, std::vector<uint8_t>* out);
-
+size_t encoded_size(const Value& value);
 /* Appends one encoded value to `out` instead of replacing its contents. Lets
  * callers assemble a frame around a pre-encoded workspace without copying it. */
 void encode_append(const Value& value, std::vector<uint8_t>* out);

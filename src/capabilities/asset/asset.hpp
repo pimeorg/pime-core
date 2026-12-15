@@ -5,17 +5,21 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "phl/handle.hpp"
+#include "platform/platform.hpp"
 
 namespace pime::cap {
 
 struct Asset {
     std::string path;      /* absolute path on disk */
-    uint64_t size = 0;     /* known at open; read() serves ranges straight from disk */
-    std::vector<uint8_t> data; /* materialized lazily by map() only */
+    uint64_t size = 0;     /* known at open; read() serves ranges from OS mapping */
+    std::shared_ptr<platform::MappedFile> mapped;
+    std::vector<uint8_t> data; /* fallback materialized lazily by map() only */
     bool loaded = false;
 };
 
@@ -37,6 +41,9 @@ public:
 
 private:
     phl::HandleRegistry<Asset> assets_;
+    mutable std::mutex map_mutex_;
+    mutable std::unordered_map<std::string, std::weak_ptr<platform::MappedFile>>
+        mapped_by_path_;
 };
 
 }  // namespace pime::cap

@@ -95,6 +95,7 @@ void sleep_ms(uint32_t ms) {
 
 void yield_thread() { std::this_thread::yield(); }
 
+#if !defined(_WIN32)
 bool path_exists(const std::string& path) {
     std::error_code ec;
     return fs::exists(fs::path(path), ec);
@@ -133,6 +134,7 @@ pime_status read_file_range(const std::string& path, uint64_t offset,
     }
     return PIME_OK;
 }
+#endif
 
 pime_status read_text_file(const std::string& path, std::string* out) {
     if (!out) return PIME_INVALID;
@@ -143,6 +145,7 @@ pime_status read_text_file(const std::string& path, std::string* out) {
     return PIME_OK;
 }
 
+#if !defined(_WIN32)
 pime_status write_file(const std::string& path, const void* data, size_t len,
                        bool append) {
     std::ofstream out(fs::path(path),
@@ -152,14 +155,17 @@ pime_status write_file(const std::string& path, const void* data, size_t len,
     if (!out) return PIME_IO;
     return PIME_OK;
 }
+#endif
 
 pime_status create_directories(const std::string& path) {
+    if (is_directory(path)) return PIME_OK;
     std::error_code ec;
     fs::create_directories(fs::path(path), ec);
     if (ec) return PIME_IO;
     return is_directory(path) ? PIME_OK : PIME_IO;
 }
 
+#if !defined(_WIN32)
 pime_status list_directory(const std::string& path, std::vector<DirEntry>* out) {
     if (!out) return PIME_INVALID;
     std::error_code ec;
@@ -179,6 +185,7 @@ pime_status list_directory(const std::string& path, std::vector<DirEntry>* out) 
     }
     return PIME_OK;
 }
+#endif
 
 pime_status remove_file(const std::string& path) {
     std::error_code ec;
@@ -192,11 +199,11 @@ pime_status remove_tree(const std::string& path) {
     return ec ? PIME_IO : PIME_OK;
 }
 
+#if !defined(_WIN32)
 pime_status replace_file(const std::string& from, const std::string& to) {
     std::error_code ec;
     fs::rename(fs::path(from), fs::path(to), ec);
     if (!ec) return PIME_OK;
-    /* Windows cannot rename over an existing file. */
     fs::remove(fs::path(to), ec);
     ec.clear();
     fs::rename(fs::path(from), fs::path(to), ec);
@@ -214,6 +221,26 @@ uint64_t file_size(const std::string& path) {
     auto size = fs::file_size(fs::path(path), ec);
     return ec ? 0 : static_cast<uint64_t>(size);
 }
+
+pime_status MappedFile::open(const std::string& path) {
+    close();
+    pime_status st = read_file(path, &fallback_);
+    if (st != PIME_OK) return st;
+    data_ = fallback_.empty() ? nullptr : fallback_.data();
+    size_ = fallback_.size();
+    open_ = true;
+    return PIME_OK;
+}
+
+void MappedFile::close() {
+    fallback_.clear();
+    data_ = nullptr;
+    size_ = 0;
+    open_ = false;
+}
+
+MappedFile::~MappedFile() { close(); }
+#endif
 
 std::string path_join(const std::string& a, const std::string& b) {
     return (fs::path(a) / fs::path(b)).string();

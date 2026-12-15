@@ -68,7 +68,7 @@ pime_status Core::plugin_load(const std::string& package_dir) {
     }
 
     codec::Package package;
-    status = packages_->install(package_dir, &package);
+    status = packages_->install_scanned(package_dir, scanned, &package);
     if (status != PIME_OK) return status;
     return add_installed(package);
 }
@@ -495,12 +495,14 @@ pime_status Core::generation_build(const uint8_t* config, uint32_t len,
                                         std::move(plugin_configs));
 
     /* Freeze this generation's plugin settings into the public descriptor
-     * catalog, in chain order. Never mutated afterwards (see Generation). */
-    for (const auto& item : built->chain)
+     * catalog, in chain order, and pre-encode static per-plugin frame slices. */
+    for (auto& item : built->chain) {
+        codec::encode(built->config.for_plugin(item.alias), &item.config_wire);
+        codec::encode(Value::text_v(item.alias), &item.plugin_wire);
         for (const auto& spec : item.manifest.settings)
             built->catalog.add_spec(item.alias, PIME_SETTING_APPLY_GENERATION,
                                     spec);
-
+    }
     const uint64_t id = built->id;
     generations_[id] = std::move(built);
     *generation = id;

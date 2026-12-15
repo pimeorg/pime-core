@@ -152,9 +152,10 @@ pime_status Store::set(const PluginCapContext& ctx, const std::string& key,
     if (key_.size() != 32) return PIME_DENIED;
     std::lock_guard<std::mutex> lock(mutex_);
     Namespace* ns = load_locked(ctx);
+    auto it = ns->data.find(key);
+    if (it != ns->data.end() && it->second == value) return PIME_OK;
     uint64_t limit = static_cast<uint64_t>(ctx.limits.store_mb) * 1024 * 1024;
     uint64_t after = usage(*ns);
-    auto it = ns->data.find(key);
     if (it != ns->data.end()) after -= key.size() + it->second.size();
     after += key.size() + value.size();
     if (limit > 0 && after > limit) return PIME_FULL;

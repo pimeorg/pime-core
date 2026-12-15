@@ -396,6 +396,47 @@ void encode_canonical_impl(const Value& v, std::vector<uint8_t>* out) {
     }
 }
 
+size_t head_size(uint64_t value) {
+    if (value < 24) return 1;
+    if (value < 0x100) return 2;
+    if (value < 0x10000) return 3;
+    if (value < 0x100000000ull) return 5;
+    return 9;
+}
+
+size_t encoded_size_impl(const Value& v) {
+    switch (v.type) {
+        case Type::Null:
+        case Type::Bool:
+            return 1;
+        case Type::UInt:
+            return head_size(v.uint_value);
+        case Type::Int:
+            return head_size(v.int_value >= 0
+                                 ? static_cast<uint64_t>(v.int_value)
+                                 : static_cast<uint64_t>(-1 - v.int_value));
+        case Type::Float:
+            return 9;
+        case Type::Bytes:
+        case Type::Text:
+            return head_size(v.text.size()) + v.text.size();
+        case Type::Array: {
+            size_t n = head_size(v.array.size());
+            for (const auto& item : v.array) n += encoded_size_impl(item);
+            return n;
+        }
+        case Type::Map: {
+            size_t n = head_size(v.map.size());
+            for (const auto& kv : v.map) {
+                n += encoded_size_impl(kv.first);
+                n += encoded_size_impl(kv.second);
+            }
+            return n;
+        }
+    }
+    return 1;
+}
+
 void encode_impl(const Value& v, std::vector<uint8_t>* out) {
     switch (v.type) {
         case Type::Null:
@@ -422,14 +463,24 @@ void encode_impl(const Value& v, std::vector<uint8_t>* out) {
             for (int i = 7; i >= 0; --i) out->push_back(static_cast<uint8_t>(bits >> (i * 8)));
             break;
         }
-        case Type::Bytes:
+        case Type::Bytes: {
             write_head(out, 2, v.text.size());
-            out->insert(out->end(), v.text.begin(), v.text.end());
+            if (!v.text.empty()) {
+                const size_t off = out->size();
+                out->resize(off + v.text.size());
+                std::memcpy(out->data() + off, v.text.data(), v.text.size());
+            }
             break;
-        case Type::Text:
+        }
+        case Type::Text: {
             write_head(out, 3, v.text.size());
-            out->insert(out->end(), v.text.begin(), v.text.end());
+            if (!v.text.empty()) {
+                const size_t off = out->size();
+                out->resize(off + v.text.size());
+                std::memcpy(out->data() + off, v.text.data(), v.text.size());
+            }
             break;
+        }
         case Type::Array:
             write_head(out, 4, v.array.size());
             for (const auto& item : v.array) encode_impl(item, out);
@@ -446,6 +497,8 @@ void encode_impl(const Value& v, std::vector<uint8_t>* out) {
 
 }  // namespace
 
+size_t encoded_size(const Value& value) { return encoded_size_impl(value); }
+
 pime_status decode(const uint8_t* data, size_t len, Value* out) {
     if (!out || (!data && len != 0)) return PIME_INVALID;
     Decoder decoder(data ? data : reinterpret_cast<const uint8_t*>(""), len);
@@ -458,9 +511,9 @@ pime_status decode(std::string_view data, Value* out) {
 
 void encode(const Value& value, std::vector<uint8_t>* out) {
     out->clear();
+    out->reserve(encoded_size_impl(value));
     encode_impl(value, out);
 }
-
 void encode_append(const Value& value, std::vector<uint8_t>* out) {
     if (!out) return;
     encode_impl(value, out);

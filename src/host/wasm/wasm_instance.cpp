@@ -303,6 +303,121 @@ public:
         return copy_envelope(reply, out, cap, out_len, PIME_OK);
     }
 
+    /* Direct zero-allocation AssetOp::Read straight into guest linear memory. */
+    pime_status read_asset(const uint8_t* in, uint32_t in_len, uint8_t* out,
+                           uint32_t cap, uint32_t* out_len, bool* handled) {
+        *handled = false;
+        if (!instance_ || !in || in_len == 0) return PIME_INVALID;
+        auto read_arg = [](const uint8_t** pp, const uint8_t* e, uint8_t info,
+                           uint64_t* val) -> bool {
+            if (info < 24) {
+                *val = info;
+                return true;
+            }
+            size_t n = 0;
+            if (info == 24) n = 1;
+            else if (info == 25) n = 2;
+            else if (info == 26) n = 4;
+            else if (info == 27) n = 8;
+            else return false;
+            if (static_cast<size_t>(e - *pp) < n) return false;
+            uint64_t v = 0;
+            for (size_t i = 0; i < n; ++i) v = (v << 8) | (*pp)[i];
+            *pp += n;
+            *val = v;
+            return true;
+        };
+        const uint8_t* p = in;
+        const uint8_t* e = in + in_len;
+        const uint8_t init = *p++;
+        if ((init >> 5) != 5) return PIME_INVALID;
+        uint64_t pairs = 0;
+        if (!read_arg(&p, e, init & 0x1F, &pairs) || pairs > 8)
+            return PIME_INVALID;
+        uint64_t handle = 0;
+        uint64_t offset = 0;
+        uint64_t length = 65536;
+        for (uint64_t i = 0; i < pairs; ++i) {
+            if (p >= e) return PIME_INVALID;
+            const uint8_t kh = *p++;
+            if ((kh >> 5) != 3) return PIME_INVALID;
+            uint64_t klen = 0;
+            if (!read_arg(&p, e, kh & 0x1F, &klen) ||
+                static_cast<uint64_t>(e - p) < klen)
+                return PIME_INVALID;
+            const char* kptr = reinterpret_cast<const char*>(p);
+            p += klen;
+            if (p >= e) return PIME_INVALID;
+            const uint8_t vh = *p++;
+            if ((vh >> 5) != 0) return PIME_INVALID;
+            uint64_t v = 0;
+            if (!read_arg(&p, e, vh & 0x1F, &v)) return PIME_INVALID;
+            if ((klen == 6 && std::memcmp(kptr, "handle", 6) == 0) ||
+                (klen == 1 && kptr[0] == 'h')) {
+                handle = v;
+            } else if (klen == 6 && std::memcmp(kptr, "offset", 6) == 0) {
+                offset = v;
+            } else if (klen == 3 && std::memcmp(kptr, "len", 3) == 0) {
+                length = v;
+            } else {
+                return PIME_INVALID;
+            }
+        }
+        if (p != e || length == 0 || length > 4u * 1024u * 1024u ||
+            offset > 0xFFFFFFFFull)
+            return PIME_INVALID;
+        if (bridge_->check(context(), "asset.read") != PIME_OK)
+            return PIME_DENIED;
+        uint32_t total_size = 0;
+        if (bridge_->asset_size(handle, &total_size) != PIME_OK ||
+            offset > total_size)
+            return PIME_INVALID;
+        const uint32_t rem = total_size - static_cast<uint32_t>(offset);
+        const uint32_t take =
+            rem < static_cast<uint32_t>(length) ? rem
+                                                : static_cast<uint32_t>(length);
+        uint8_t hdr[24] = {
+            0xA2,
+            0x66, 's', 't', 'a', 't', 'u', 's',
+            0x00,
+            0x66, 'r', 'e', 's', 'u', 'l', 't',
+        };
+        uint32_t hdr_len = 16;
+        if (take < 24) {
+            hdr[hdr_len++] = static_cast<uint8_t>(0x40 | take);
+        } else if (take < 0x100) {
+            hdr[hdr_len++] = 0x58;
+            hdr[hdr_len++] = static_cast<uint8_t>(take);
+        } else if (take < 0x10000) {
+            hdr[hdr_len++] = 0x59;
+            hdr[hdr_len++] = static_cast<uint8_t>(take >> 8);
+            hdr[hdr_len++] = static_cast<uint8_t>(take);
+        } else {
+            hdr[hdr_len++] = 0x5A;
+            hdr[hdr_len++] = static_cast<uint8_t>(take >> 24);
+            hdr[hdr_len++] = static_cast<uint8_t>(take >> 16);
+            hdr[hdr_len++] = static_cast<uint8_t>(take >> 8);
+            hdr[hdr_len++] = static_cast<uint8_t>(take);
+        }
+        const uint32_t total_reply = hdr_len + take;
+        *handled = true;
+        if (out_len) *out_len = total_reply;
+        if (total_reply > cap) return PIME_BUFFER_TOO_SMALL;
+        if (!out) return PIME_INVALID;
+        std::memcpy(out, hdr, hdr_len);
+        if (take > 0) {
+            uint32_t got = 0;
+            const pime_status st = bridge_->asset_read(
+                context(), handle, static_cast<uint32_t>(offset), take,
+                out + hdr_len, cap - hdr_len, &got);
+            if (st != PIME_OK || got != take) {
+                *handled = false;
+                return st;
+            }
+        }
+        return PIME_OK;
+    }
+
     static WasmInstance* from(wasm_exec_env_t env) { return own(env); }
 
 private:
@@ -310,7 +425,6 @@ private:
                            uint32_t in_len, std::vector<uint8_t>* out) {
         if (!instance_ || !exec_env_ || !func) return PIME_CLOSED;
         uint64_t in_offset = 0;
-        bool allocated = false;
         if (in_len && in) {
             if (scratch_ptr_ && scratch_cap_ >= in_len) {
                 std::memcpy(
@@ -318,9 +432,14 @@ private:
                     in_len);
                 in_offset = scratch_ptr_;
             } else {
-                in_offset = guest_alloc(in_len, 8);
-                if (!in_offset) return PIME_NO_MEMORY;
-                allocated = true;
+                if (in_len > in_cap_) {
+                    if (in_offset_) guest_free(static_cast<uint32_t>(in_offset_));
+                    const uint32_t next_cap = std::max(in_len, in_cap_ * 2);
+                    in_offset_ = guest_alloc(next_cap, 8);
+                    in_cap_ = in_offset_ ? next_cap : 0;
+                }
+                if (!in_offset_) return PIME_NO_MEMORY;
+                in_offset = in_offset_;
                 std::memcpy(
                     wasm_runtime_addr_app_to_native(instance_, in_offset), in,
                     in_len);
@@ -352,7 +471,6 @@ private:
             }
         }
 
-        if (allocated) guest_free(static_cast<uint32_t>(in_offset));
         if (st != PIME_OK) return st;
 
         const uint32_t length = out_len();
@@ -363,13 +481,6 @@ private:
         return PIME_OK;
     }
 
-    /* ---- growable guest allocator ----------------------------------------
-     *
-     * The plugin owns its memory: it calls pime_host_alloc/free through the
-     * core, and the core uses the same allocator for frame buffers. The
-     * linear memory starts with only the module's static pages; pages are
-     * appended on demand (wasm_runtime_enlarge_memory) up to the plugin's
-     * declared memory_mb. No fixed app heap is reserved at instantiation. */
     static uint32_t align_up(uint32_t value, uint32_t align) {
         return (value + align - 1) & ~(align - 1);
     }
@@ -424,17 +535,32 @@ private:
             const uint32_t end = start + rounded;
             if (end < start || end > block.offset + block.size) continue;
 
-            /* Replace the free block with the allocated slot plus any
-             * alignment prefix and tail that remain free. */
-            heap_blocks_.erase(heap_blocks_.begin() + i);
-            if (start > block.offset) {
-                heap_blocks_.push_back(
-                    HeapBlock{block.offset, start - block.offset, true});
-            }
-            heap_blocks_.push_back(HeapBlock{start, rounded, false});
-            if (end < block.offset + block.size) {
-                heap_blocks_.push_back(
+            /* Keep heap_blocks_ sorted by offset so guest_free coalesces in O(1). */
+            const bool has_prefix = start > block.offset;
+            const bool has_suffix = end < block.offset + block.size;
+            if (!has_prefix && !has_suffix) {
+                heap_blocks_[i].free = false;
+            } else if (!has_prefix && has_suffix) {
+                heap_blocks_[i] = HeapBlock{start, rounded, false};
+                heap_blocks_.insert(
+                    heap_blocks_.begin() + static_cast<ptrdiff_t>(i + 1),
                     HeapBlock{end, block.offset + block.size - end, true});
+            } else if (has_prefix && !has_suffix) {
+                heap_blocks_[i] =
+                    HeapBlock{block.offset, start - block.offset, true};
+                heap_blocks_.insert(
+                    heap_blocks_.begin() + static_cast<ptrdiff_t>(i + 1),
+                    HeapBlock{start, rounded, false});
+            } else {
+                heap_blocks_[i] =
+                    HeapBlock{block.offset, start - block.offset, true};
+                HeapBlock tail[2] = {
+                    HeapBlock{start, rounded, false},
+                    HeapBlock{end, block.offset + block.size - end, true},
+                };
+                heap_blocks_.insert(
+                    heap_blocks_.begin() + static_cast<ptrdiff_t>(i + 1), tail,
+                    tail + 2);
             }
             return start;
         }
@@ -442,6 +568,16 @@ private:
         const uint32_t start = align_up(heap_end_, align);
         const uint32_t end = start + rounded;
         if (end < start || !grow_memory(end)) return 0;
+        if (start > heap_end_) {
+            if (!heap_blocks_.empty() && heap_blocks_.back().free &&
+                heap_blocks_.back().offset + heap_blocks_.back().size ==
+                    heap_end_) {
+                heap_blocks_.back().size += start - heap_end_;
+            } else {
+                heap_blocks_.push_back(
+                    HeapBlock{heap_end_, start - heap_end_, true});
+            }
+        }
         heap_blocks_.push_back(HeapBlock{start, rounded, false});
         heap_end_ = end;
         return start;
@@ -449,31 +585,25 @@ private:
 
     void guest_free(uint32_t offset) {
         if (!offset || offset < heap_base_ || offset >= heap_end_) return;
-        for (size_t i = 0; i < heap_blocks_.size(); ++i) {
-            HeapBlock& block = heap_blocks_[i];
-            if (block.offset != offset || block.free) continue;
-            block.free = true;
-            /* Coalesce with the next block (vector may not be sorted after
-             * the split in guest_alloc; do a small find/merge pass). */
-            for (;;) {
-                bool merged = false;
-                for (size_t j = 0; j < heap_blocks_.size(); ++j) {
-                    HeapBlock& left = heap_blocks_[j];
-                    if (!left.free) continue;
-                    for (size_t k = 0; k < heap_blocks_.size(); ++k) {
-                        HeapBlock& right = heap_blocks_[k];
-                        if (j == k || !right.free) continue;
-                        if (left.offset + left.size != right.offset) continue;
-                        left.size += right.size;
-                        heap_blocks_.erase(heap_blocks_.begin() + k);
-                        merged = true;
-                        break;
-                    }
-                    if (merged) break;
-                }
-                if (!merged) break;
-            }
-            return;
+        auto it = std::lower_bound(
+            heap_blocks_.begin(), heap_blocks_.end(), offset,
+            [](const HeapBlock& b, uint32_t off) { return b.offset < off; });
+        if (it == heap_blocks_.end() || it->offset != offset || it->free) return;
+        it->free = true;
+        size_t idx = static_cast<size_t>(it - heap_blocks_.begin());
+        if (idx + 1 < heap_blocks_.size() && heap_blocks_[idx + 1].free &&
+            heap_blocks_[idx].offset + heap_blocks_[idx].size ==
+                heap_blocks_[idx + 1].offset) {
+            heap_blocks_[idx].size += heap_blocks_[idx + 1].size;
+            heap_blocks_.erase(heap_blocks_.begin() +
+                               static_cast<ptrdiff_t>(idx + 1));
+        }
+        if (idx > 0 && heap_blocks_[idx - 1].free &&
+            heap_blocks_[idx - 1].offset + heap_blocks_[idx - 1].size ==
+                heap_blocks_[idx].offset) {
+            heap_blocks_[idx - 1].size += heap_blocks_[idx].size;
+            heap_blocks_.erase(heap_blocks_.begin() +
+                               static_cast<ptrdiff_t>(idx));
         }
     }
 
@@ -545,6 +675,8 @@ private:
 
     uint64_t scratch_ptr_ = 0;
     uint32_t scratch_cap_ = 0;
+    uint64_t in_offset_ = 0;
+    uint32_t in_cap_ = 0;
     uint64_t out_offset_ = 0;
     uint64_t out_len_offset_ = 0;
     uint32_t out_cap_ = 0;
@@ -1049,8 +1181,16 @@ uint32_t h_asset(wasm_exec_env_t env, const uint8_t* op, const uint8_t* in,
                  uint32_t in_len, uint8_t* out, uint32_t cap,
                  uint32_t* out_len) {
     WasmInstance* self = own(env);
-    if (self && op && *op == static_cast<uint8_t>(AssetOp::Map))
-        return self->map_asset(in, in_len, out, cap, out_len);
+    if (self && op) {
+        if (*op == static_cast<uint8_t>(AssetOp::Read)) {
+            bool handled = false;
+            const pime_status st =
+                self->read_asset(in, in_len, out, cap, out_len, &handled);
+            if (handled) return st;
+        } else if (*op == static_cast<uint8_t>(AssetOp::Map)) {
+            return self->map_asset(in, in_len, out, cap, out_len);
+        }
+    }
     return forward_op(env, HostKind::Asset, op, in, in_len, out, cap, out_len);
 }
 uint32_t h_config(wasm_exec_env_t env, const uint8_t* op, const uint8_t* in,

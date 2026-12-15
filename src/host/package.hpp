@@ -33,6 +33,9 @@ public:
     pime_status verify(const codec::Package& package) const;
     /* Verifies then atomically installs into plugin_dir/<id>/<version>. */
     pime_status install(const std::string& source_dir, codec::Package* out);
+    pime_status install_scanned(const std::string& source_dir,
+                                const codec::Package& scanned,
+                                codec::Package* out);
     pime_status uninstall(const std::string& id, const std::string& version) const;
 
     std::string install_path(const std::string& id,

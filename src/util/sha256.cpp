@@ -1,6 +1,12 @@
 #include "sha256.hpp"
 
 #include <cstring>
+#include <mutex>
+
+#if defined(_WIN32)
+#include <windows.h>
+#include <bcrypt.h>
+#endif
 
 namespace pime::crypto_hash {
 
@@ -114,6 +120,37 @@ std::array<uint8_t, 32> Sha256::final() {
 }
 
 std::array<uint8_t, 32> sha256(const void* data, size_t len) {
+#if defined(_WIN32)
+    if (len >= 512) {
+        static std::once_flag s_once;
+        static BCRYPT_ALG_HANDLE s_alg = nullptr;
+        std::call_once(s_once, [] {
+            BCryptOpenAlgorithmProvider(&s_alg, BCRYPT_SHA256_ALGORITHM,
+                                        nullptr, 0);
+        });
+        if (s_alg) {
+            BCRYPT_HASH_HANDLE hash = nullptr;
+            if (BCryptCreateHash(s_alg, &hash, nullptr, 0, nullptr, 0, 0) == 0) {
+                const uint8_t* p = static_cast<const uint8_t*>(data);
+                size_t rem = len;
+                NTSTATUS st = 0;
+                while (rem > 0 && st == 0) {
+                    const ULONG chunk = static_cast<ULONG>(
+                        rem > 0x40000000u ? 0x40000000u : rem);
+                    st = BCryptHashData(hash, const_cast<PUCHAR>(p), chunk, 0);
+                    p += chunk;
+                    rem -= chunk;
+                }
+                std::array<uint8_t, 32> out{};
+                if (st == 0 && BCryptFinishHash(hash, out.data(), 32, 0) == 0) {
+                    BCryptDestroyHash(hash);
+                    return out;
+                }
+                BCryptDestroyHash(hash);
+            }
+        }
+    }
+#endif
     Sha256 h;
     h.update(data, len);
     return h.final();
