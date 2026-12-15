@@ -22,11 +22,33 @@
 #if defined(_WIN32) && !defined(PIME_HAVE_OPENSSL)
 #include <windows.h>
 #include <bcrypt.h>
+#include <mutex>
 #endif
 
 namespace pime::cap::crypto {
 
 namespace {
+
+#if defined(_WIN32) && !defined(PIME_HAVE_OPENSSL)
+BCRYPT_ALG_HANDLE aes_gcm_alg() {
+    static BCRYPT_ALG_HANDLE handle = nullptr;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        BCRYPT_ALG_HANDLE h = nullptr;
+        if (BCryptOpenAlgorithmProvider(&h, BCRYPT_AES_ALGORITHM, nullptr, 0) >= 0) {
+            if (BCryptSetProperty(
+                    h, BCRYPT_CHAINING_MODE,
+                    reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(BCRYPT_CHAIN_MODE_GCM)),
+                    static_cast<ULONG>(sizeof(BCRYPT_CHAIN_MODE_GCM)), 0) >= 0) {
+                handle = h;
+            } else {
+                BCryptCloseAlgorithmProvider(h, 0);
+            }
+        }
+    });
+    return handle;
+}
+#endif
 
 std::string normalize_alg(const std::string& alg) {
     std::string out = to_lower(alg);
@@ -200,20 +222,12 @@ pime_status aead_encrypt(const std::string& alg,
     if (normalize_alg(alg) != "aes-256-gcm") return PIME_UNSUPPORTED;
     if (key.size() != 32 || iv.size() != 12) return PIME_INVALID;
 
-    BCRYPT_ALG_HANDLE alg_handle = nullptr;
+    BCRYPT_ALG_HANDLE alg_handle = aes_gcm_alg();
+    if (!alg_handle) return PIME_RESOURCE;
     BCRYPT_KEY_HANDLE key_handle = nullptr;
-    NTSTATUS status = BCryptOpenAlgorithmProvider(
-        &alg_handle, BCRYPT_AES_ALGORITHM, nullptr, 0);
-    if (status < 0) return PIME_RESOURCE;
-    status = BCryptSetProperty(
-        alg_handle, BCRYPT_CHAINING_MODE,
-        reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(BCRYPT_CHAIN_MODE_GCM)),
-        static_cast<ULONG>(sizeof(BCRYPT_CHAIN_MODE_GCM)), 0);
-    if (status >= 0) {
-        status = BCryptGenerateSymmetricKey(
-            alg_handle, &key_handle, nullptr, 0,
-            const_cast<PUCHAR>(key.data()), static_cast<ULONG>(key.size()), 0);
-    }
+    NTSTATUS status = BCryptGenerateSymmetricKey(
+        alg_handle, &key_handle, nullptr, 0,
+        const_cast<PUCHAR>(key.data()), static_cast<ULONG>(key.size()), 0);
 
     pime_status result = PIME_RESOURCE;
     if (status >= 0) {
@@ -239,7 +253,6 @@ pime_status aead_encrypt(const std::string& alg,
         }
     }
     if (key_handle) BCryptDestroyKey(key_handle);
-    if (alg_handle) BCryptCloseAlgorithmProvider(alg_handle, 0);
     return result;
 #else
     (void)alg; (void)key; (void)iv; (void)aad; (void)plaintext; (void)len;
@@ -295,20 +308,12 @@ pime_status aead_decrypt(const std::string& alg,
     if (key.size() != 32 || iv.size() != 12 || tag.size() != 16)
         return PIME_INVALID;
 
-    BCRYPT_ALG_HANDLE alg_handle = nullptr;
+    BCRYPT_ALG_HANDLE alg_handle = aes_gcm_alg();
+    if (!alg_handle) return PIME_RESOURCE;
     BCRYPT_KEY_HANDLE key_handle = nullptr;
-    NTSTATUS status = BCryptOpenAlgorithmProvider(
-        &alg_handle, BCRYPT_AES_ALGORITHM, nullptr, 0);
-    if (status < 0) return PIME_RESOURCE;
-    status = BCryptSetProperty(
-        alg_handle, BCRYPT_CHAINING_MODE,
-        reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(BCRYPT_CHAIN_MODE_GCM)),
-        static_cast<ULONG>(sizeof(BCRYPT_CHAIN_MODE_GCM)), 0);
-    if (status >= 0) {
-        status = BCryptGenerateSymmetricKey(
-            alg_handle, &key_handle, nullptr, 0,
-            const_cast<PUCHAR>(key.data()), static_cast<ULONG>(key.size()), 0);
-    }
+    NTSTATUS status = BCryptGenerateSymmetricKey(
+        alg_handle, &key_handle, nullptr, 0,
+        const_cast<PUCHAR>(key.data()), static_cast<ULONG>(key.size()), 0);
 
     pime_status result = PIME_RESOURCE;
     if (status >= 0) {
@@ -334,7 +339,6 @@ pime_status aead_decrypt(const std::string& alg,
         }
     }
     if (key_handle) BCryptDestroyKey(key_handle);
-    if (alg_handle) BCryptCloseAlgorithmProvider(alg_handle, 0);
     return result;
 #else
     (void)alg; (void)key; (void)iv; (void)aad; (void)ciphertext; (void)len;

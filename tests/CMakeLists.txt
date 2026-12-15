@@ -55,7 +55,7 @@ target_include_directories(pime_core_internal PUBLIC
 )
 target_compile_definitions(pime_core_internal PUBLIC PIME_TEST_INTERNAL)
 if(WIN32)
-    target_link_libraries(pime_core_internal PUBLIC bcrypt)
+    target_link_libraries(pime_core_internal PUBLIC bcrypt ws2_32)
 endif()
 
 add_executable(pime_tests
