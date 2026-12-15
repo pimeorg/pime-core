@@ -293,9 +293,14 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
             !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
               (c >= '0' && c <= '9'));
     }
+    const bool is_candidate_event =
+        event.is_map() && event.has("type") &&
+        string_field(event, "type") == "candidate";
+    const bool maybe_partial =
+        !session->composition.empty() && (is_key_event || is_candidate_event);
     std::map<std::string, Value> state_snapshot;
     std::map<std::string, uint32_t> schema_snapshot;
-    if (depth == 0 && maybe_precommit) {
+    if (depth == 0 && (maybe_precommit || maybe_partial)) {
         state_snapshot = session->state;
         schema_snapshot = session->state_schema;
     }
@@ -458,6 +463,32 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
         }
     }
 
+    if (depth == 0 && maybe_partial && commands) {
+        std::string partial_text;
+        uint64_t partial_consumed = 0;
+        bool has_partial = false;
+        for (const Value& command : *commands) {
+            if (command.is_map() &&
+                string_field(command, "type") == "partial_select") {
+                partial_text = string_field(command, "text");
+                partial_consumed = uint_field(command, "consumed");
+                has_partial = !partial_text.empty() && partial_consumed > 0;
+                break;
+            }
+        }
+        if (has_partial) {
+            session->state = state_snapshot;
+            session->state_schema = schema_snapshot;
+            commands->clear();
+
+            Value partial = make_map();
+            partial.set("type", text_value("partial_select"));
+            partial.set("text", text_value(partial_text));
+            partial.set("consumed", Value::uint_v(partial_consumed));
+            return run_event(session, partial, handled, commands, depth + 1);
+        }
+    }
+
     if (commands && !commands->empty()) {
         result = apply_commands(session, *commands);
     }
@@ -551,7 +582,7 @@ pime_status Core::apply_command(Session* session, const codec::Value& command) {
         if (session) session->composition = text;
         return sink_.set_composition(sink_ud_, &composition);
     }
-    if (type == "precommit") {
+    if (type == "precommit" || type == "partial_select") {
         /* Handled by run_event before commands are applied; a stray one from
          * an async event is simply ignored. */
         return PIME_OK;
