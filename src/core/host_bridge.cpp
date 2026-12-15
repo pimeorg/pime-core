@@ -356,18 +356,40 @@ pime_status Core::invoke(const host::HostCallContext& context,
             if (!allowed("asset.read")) return deny();
             const auto asset_op = static_cast<host::AssetOp>(op);
             const std::string& root = context.caps->asset_dir;
+            const std::string dicts_root =
+                options_.data_dir.empty()
+                    ? std::string()
+                    : platform::path_join(options_.data_dir, "dicts");
             if (asset_op == host::AssetOp::List) {
+                const std::string prefix = string_field(request, "prefix");
+                Value list = make_array();
+                if (prefix == "@dicts" || prefix == "@dicts/") {
+                    if (!dicts_root.empty() && platform::path_exists(dicts_root)) {
+                        std::vector<std::string> names;
+                        pime_status status = assets_.list(dicts_root, &names);
+                        if (status != PIME_OK) return reply(status, Value::null());
+                        for (const auto& name : names)
+                            list.push(Value::text_v("@dicts/" + name));
+                    }
+                    return reply(PIME_OK, std::move(list));
+                }
                 std::vector<std::string> names;
                 pime_status status = assets_.list(root, &names);
                 if (status != PIME_OK) return reply(status, Value::null());
-                Value list = make_array();
                 for (const auto& name : names) list.push(Value::text_v(name));
                 return reply(PIME_OK, std::move(list));
             }
             if (asset_op == host::AssetOp::Open) {
                 uint64_t handle = 0;
-                pime_status status =
-                    assets_.open(root, string_field(request, "path"), &handle);
+                const std::string path = string_field(request, "path");
+                pime_status status = PIME_NOT_FOUND;
+                if (path.rfind("@dicts/", 0) == 0) {
+                    if (!dicts_root.empty()) {
+                        status = assets_.open(dicts_root, path.substr(7), &handle);
+                    }
+                } else {
+                    status = assets_.open(root, path, &handle);
+                }
                 if (status != PIME_OK) return reply(status, Value::null());
                 Value result = make_map();
                 result.set("handle", Value::uint_v(handle));
