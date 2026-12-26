@@ -22,6 +22,21 @@ public:
     virtual pime_status init(const std::vector<uint8_t>& config) = 0;
     virtual pime_status process(const uint8_t* in, uint32_t in_len,
                                 std::vector<uint8_t>* out) = 0;
+    /* Zero-copy view variant: runtimes backed by an owned linear buffer (WASM)
+     * may return a direct pointer into their output buffer without copying into
+     * `scratch_out`. The returned view remains valid until the next call on
+     * this instance. */
+    virtual pime_status process_view(const uint8_t* in, uint32_t in_len,
+                                     std::vector<uint8_t>* scratch_out,
+                                     const uint8_t** out_ptr,
+                                     uint32_t* out_len) {
+        pime_status st = process(in, in_len, scratch_out);
+        if (st == PIME_OK) {
+            *out_ptr = scratch_out->data();
+            *out_len = static_cast<uint32_t>(scratch_out->size());
+        }
+        return st;
+    }
     virtual pime_status on_event(const uint8_t* evt, uint32_t evt_len,
                                  std::vector<uint8_t>* out) = 0;
     virtual void shutdown() = 0;

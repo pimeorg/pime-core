@@ -43,6 +43,7 @@ public:
 private:
     struct Namespace {
         std::map<std::string, std::string> data;
+        uint64_t used_bytes = 0;
         uint32_t schema = 0;
         bool loaded = false;
         bool dirty = false;

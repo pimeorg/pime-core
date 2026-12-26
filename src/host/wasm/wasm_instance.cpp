@@ -123,13 +123,29 @@ public:
 
     pime_status process(const uint8_t* in, uint32_t in_len,
                         std::vector<uint8_t>* out) override {
-        return call_frame(func_process_, in, in_len, out);
+        const uint8_t* ptr = nullptr;
+        uint32_t len = 0;
+        const pime_status st = call_frame_view(func_process_, in, in_len, &ptr, &len);
+        if (st != PIME_OK) return st;
+        out->assign(ptr, ptr + len);
+        return PIME_OK;
+    }
+
+    pime_status process_view(const uint8_t* in, uint32_t in_len,
+                             std::vector<uint8_t>*, const uint8_t** out_ptr,
+                             uint32_t* out_len) override {
+        return call_frame_view(func_process_, in, in_len, out_ptr, out_len);
     }
 
     pime_status on_event(const uint8_t* evt, uint32_t evt_len,
                          std::vector<uint8_t>* out) override {
         if (!func_event_) return PIME_UNSUPPORTED;
-        return call_frame(func_event_, evt, evt_len, out);
+        const uint8_t* ptr = nullptr;
+        uint32_t len = 0;
+        const pime_status st = call_frame_view(func_event_, evt, evt_len, &ptr, &len);
+        if (st != PIME_OK) return st;
+        out->assign(ptr, ptr + len);
+        return PIME_OK;
     }
 
     void set_session(uint64_t session_id, bool secure,
@@ -152,6 +168,7 @@ public:
             wasm_runtime_deinstantiate(instance_);
             instance_ = nullptr;
         }
+        native_mem_base_ = nullptr;
         if (module_) {
             wasm_runtime_unload(module_);
             module_ = nullptr;
@@ -418,18 +435,246 @@ public:
         return PIME_OK;
     }
 
+    pime_status time_query_direct(uint32_t kind, uint64_t* out) {
+        return bridge_->time_query(context(), kind, out);
+    }
+
+    /* Direct zero-Value fast path for StoreOp::Get/Set/Del/Scan/Flush straight
+     * into guest linear memory. Falls back to invoke_raw on unknown keys/ops. */
+    pime_status store_direct(uint8_t op, const uint8_t* in, uint32_t in_len,
+                             uint8_t* out, uint32_t cap, uint32_t* out_len,
+                             bool* handled) {
+        *handled = false;
+        const auto sop = static_cast<StoreOp>(op);
+        if (sop != StoreOp::Get && sop != StoreOp::Set &&
+            sop != StoreOp::Del && sop != StoreOp::Scan &&
+            sop != StoreOp::Flush) {
+            return PIME_OK;
+        }
+        auto read_arg = [](const uint8_t** pp, const uint8_t* e, uint8_t info,
+                           uint64_t* val) -> bool {
+            if (info < 24) { *val = info; return true; }
+            size_t n = (info == 24) ? 1 : (info == 25) ? 2 : (info == 26) ? 4 : (info == 27) ? 8 : 0;
+            if (!n || static_cast<size_t>(e - *pp) < n) return false;
+            uint64_t v = 0;
+            for (size_t i = 0; i < n; ++i) v = (v << 8) | (*pp)[i];
+            *pp += n;
+            *val = v;
+            return true;
+        };
+        auto put_head = [](uint8_t* buf, uint32_t cap_b, uint32_t* pos,
+                           uint8_t major, uint64_t v) {
+            auto push = [&](uint8_t b) {
+                if (*pos < cap_b && buf) buf[*pos] = b;
+                ++(*pos);
+            };
+            const uint8_t m = static_cast<uint8_t>(major << 5);
+            if (v < 24) {
+                push(static_cast<uint8_t>(m | v));
+            } else if (v <= 0xff) {
+                push(static_cast<uint8_t>(m | 24));
+                push(static_cast<uint8_t>(v));
+            } else if (v <= 0xffff) {
+                push(static_cast<uint8_t>(m | 25));
+                push(static_cast<uint8_t>(v >> 8));
+                push(static_cast<uint8_t>(v));
+            } else {
+                push(static_cast<uint8_t>(m | 26));
+                for (int s = 24; s >= 0; s -= 8)
+                    push(static_cast<uint8_t>(v >> s));
+            }
+        };
+        auto put_bytes = [](uint8_t* buf, uint32_t cap_b, uint32_t* pos,
+                            const void* src, size_t n) {
+            if (n > 0 && buf && *pos + n <= cap_b) {
+                std::memcpy(buf + *pos, src, n);
+            }
+            *pos += static_cast<uint32_t>(n);
+        };
+        auto put_text = [&](uint8_t* buf, uint32_t cap_b, uint32_t* pos,
+                            std::string_view s) {
+            put_head(buf, cap_b, pos, 3, s.size());
+            put_bytes(buf, cap_b, pos, s.data(), s.size());
+        };
+
+        std::string_view key_sv;
+        std::string_view val_sv;
+        std::string_view prefix_sv;
+        uint64_t limit = 1000;
+        bool has_val = false;
+        if (in_len > 0) {
+            if (!in) return PIME_INVALID;
+            const uint8_t* p = in;
+            const uint8_t* e = in + in_len;
+            const uint8_t init = *p++;
+            if ((init >> 5) != 5) return PIME_OK;
+            uint64_t pairs = 0;
+            if (!read_arg(&p, e, init & 0x1F, &pairs) || pairs > 8) return PIME_OK;
+            for (uint64_t i = 0; i < pairs; ++i) {
+                if (p >= e) return PIME_OK;
+                const uint8_t kh = *p++;
+                if ((kh >> 5) != 3) return PIME_OK;
+                uint64_t klen = 0;
+                if (!read_arg(&p, e, kh & 0x1F, &klen) ||
+                    static_cast<uint64_t>(e - p) < klen) return PIME_OK;
+                const std::string_view k(reinterpret_cast<const char*>(p),
+                                         static_cast<size_t>(klen));
+                p += static_cast<size_t>(klen);
+                if (p >= e) return PIME_OK;
+                const uint8_t vh = *p++;
+                const uint8_t vm = vh >> 5;
+                uint64_t varg = 0;
+                if (!read_arg(&p, e, vh & 0x1F, &varg)) return PIME_OK;
+                if (vm == 3 || vm == 2) {
+                    if (varg > static_cast<uint64_t>(e - p)) return PIME_OK;
+                    const std::string_view sv(reinterpret_cast<const char*>(p),
+                                              static_cast<size_t>(varg));
+                    p += static_cast<size_t>(varg);
+                    if (k == "key" || k == "k") key_sv = sv;
+                    else if (k == "value" || k == "v") { val_sv = sv; has_val = true; }
+                    else if (k == "prefix") prefix_sv = sv;
+                    else return PIME_OK;
+                } else if (vm == 0 && k == "limit") {
+                    limit = varg;
+                } else {
+                    return PIME_OK;
+                }
+            }
+            if (p != e) return PIME_OK;
+        }
+
+        const HostCallContext ctx = context();
+        if (sop == StoreOp::Get) {
+            std::string val;
+            bool found = false;
+            const pime_status st = bridge_->store_get_direct(ctx, key_sv, &val, &found);
+            if (st != PIME_OK) return PIME_OK; /* fallback encodes error envelope */
+            *handled = true;
+            uint32_t pos = 0;
+            static constexpr uint8_t kPrefix[16] = {
+                0xA2, 0x66, 's','t','a','t','u','s', 0x00,
+                0x66, 'r','e','s','u','l','t'
+            };
+            put_bytes(out, cap, &pos, kPrefix, 16);
+            put_head(out, cap, &pos, 5, 2);
+            put_text(out, cap, &pos, "found");
+            const uint8_t bf = found ? 0xF5 : 0xF4;
+            put_bytes(out, cap, &pos, &bf, 1);
+            put_text(out, cap, &pos, "value");
+            put_text(out, cap, &pos, val);
+            if (out_len) *out_len = pos;
+            return pos > cap ? PIME_BUFFER_TOO_SMALL : PIME_OK;
+        }
+        if (sop == StoreOp::Set) {
+            if (!has_val) return PIME_OK;
+            const pime_status st = bridge_->store_set_direct(ctx, key_sv, std::string(val_sv));
+            if (st != PIME_OK) return PIME_OK;
+            *handled = true;
+            static constexpr uint8_t kOkEmptyMap[17] = {
+                0xA2, 0x66, 's','t','a','t','u','s', 0x00,
+                0x66, 'r','e','s','u','l','t', 0xA0
+            };
+            if (out_len) *out_len = 17;
+            if (17 > cap) return PIME_BUFFER_TOO_SMALL;
+            if (!out) return PIME_INVALID;
+            std::memcpy(out, kOkEmptyMap, 17);
+            return PIME_OK;
+        }
+        if (sop == StoreOp::Del) {
+            bool deleted = false;
+            const pime_status st = bridge_->store_del_direct(ctx, key_sv, &deleted);
+            if (st != PIME_OK) return PIME_OK;
+            *handled = true;
+            uint32_t pos = 0;
+            static constexpr uint8_t kPrefix[16] = {
+                0xA2, 0x66, 's','t','a','t','u','s', 0x00,
+                0x66, 'r','e','s','u','l','t'
+            };
+            put_bytes(out, cap, &pos, kPrefix, 16);
+            put_head(out, cap, &pos, 5, 1);
+            put_text(out, cap, &pos, "deleted");
+            const uint8_t bd = deleted ? 0xF5 : 0xF4;
+            put_bytes(out, cap, &pos, &bd, 1);
+            if (out_len) *out_len = pos;
+            return pos > cap ? PIME_BUFFER_TOO_SMALL : PIME_OK;
+        }
+        if (sop == StoreOp::Scan) {
+            std::vector<std::pair<std::string, std::string>> items;
+            const pime_status st = bridge_->store_scan_direct(
+                ctx, prefix_sv, static_cast<uint32_t>(limit), &items);
+            if (st != PIME_OK) return PIME_OK;
+            *handled = true;
+            if (items.empty()) {
+                static constexpr uint8_t kOkEmptyArr[17] = {
+                    0xA2, 0x66, 's','t','a','t','u','s', 0x00,
+                    0x66, 'r','e','s','u','l','t', 0x80
+                };
+                if (out_len) *out_len = 17;
+                if (17 > cap) return PIME_BUFFER_TOO_SMALL;
+                if (!out) return PIME_INVALID;
+                std::memcpy(out, kOkEmptyArr, 17);
+                return PIME_OK;
+            }
+            uint32_t pos = 0;
+            static constexpr uint8_t kPrefix[16] = {
+                0xA2, 0x66, 's','t','a','t','u','s', 0x00,
+                0x66, 'r','e','s','u','l','t'
+            };
+            put_bytes(out, cap, &pos, kPrefix, 16);
+            put_head(out, cap, &pos, 4, items.size());
+            for (const auto& kv : items) {
+                static constexpr uint8_t kItemHead[3] = {0xA2, 0x61, 'k'};
+                put_bytes(out, cap, &pos, kItemHead, 3);
+                put_text(out, cap, &pos, kv.first);
+                static constexpr uint8_t kValHead[2] = {0x61, 'v'};
+                put_bytes(out, cap, &pos, kValHead, 2);
+                put_text(out, cap, &pos, kv.second);
+            }
+            if (out_len) *out_len = pos;
+            return pos > cap ? PIME_BUFFER_TOO_SMALL : PIME_OK;
+        }
+        if (sop == StoreOp::Flush) {
+            const pime_status st = bridge_->store_flush_direct(ctx);
+            if (st != PIME_OK) return PIME_OK;
+            *handled = true;
+            static constexpr uint8_t kOkEmptyMap[17] = {
+                0xA2, 0x66, 's','t','a','t','u','s', 0x00,
+                0x66, 'r','e','s','u','l','t', 0xA0
+            };
+            if (out_len) *out_len = 17;
+            if (17 > cap) return PIME_BUFFER_TOO_SMALL;
+            if (!out) return PIME_INVALID;
+            std::memcpy(out, kOkEmptyMap, 17);
+            return PIME_OK;
+        }
+        return PIME_OK;
+    }
+
     static WasmInstance* from(wasm_exec_env_t env) { return own(env); }
 
 private:
-    pime_status call_frame(wasm_function_inst_t func, const uint8_t* in,
-                           uint32_t in_len, std::vector<uint8_t>* out) {
+    uint8_t* mem_ptr(uint64_t offset) const {
+        return native_mem_base_ ? (native_mem_base_ + offset)
+                                : static_cast<uint8_t*>(
+                                      wasm_runtime_addr_app_to_native(
+                                          instance_, offset));
+    }
+
+    void refresh_mem_base() {
+        native_mem_base_ = instance_
+                               ? static_cast<uint8_t*>(
+                                     wasm_runtime_addr_app_to_native(instance_, 0))
+                               : nullptr;
+    }
+
+    pime_status call_frame_view(wasm_function_inst_t func, const uint8_t* in,
+                                uint32_t in_len, const uint8_t** out_ptr,
+                                uint32_t* out_size) {
         if (!instance_ || !exec_env_ || !func) return PIME_CLOSED;
         uint64_t in_offset = 0;
         if (in_len && in) {
             if (scratch_ptr_ && scratch_cap_ >= in_len) {
-                std::memcpy(
-                    wasm_runtime_addr_app_to_native(instance_, scratch_ptr_), in,
-                    in_len);
+                std::memcpy(mem_ptr(scratch_ptr_), in, in_len);
                 in_offset = scratch_ptr_;
             } else {
                 if (in_len > in_cap_) {
@@ -440,9 +685,7 @@ private:
                 }
                 if (!in_offset_) return PIME_NO_MEMORY;
                 in_offset = in_offset_;
-                std::memcpy(
-                    wasm_runtime_addr_app_to_native(instance_, in_offset), in,
-                    in_len);
+                std::memcpy(mem_ptr(in_offset), in, in_len);
             }
         }
         set_out_len(0);
@@ -475,9 +718,8 @@ private:
 
         const uint32_t length = out_len();
         if (length > out_cap_) return PIME_CORRUPT;
-        const uint8_t* data = static_cast<const uint8_t*>(
-            wasm_runtime_addr_app_to_native(instance_, out_offset_));
-        out->assign(data, data + length);
+        *out_ptr = mem_ptr(out_offset_);
+        *out_size = length;
         return PIME_OK;
     }
 
@@ -507,6 +749,7 @@ private:
         if (cap > 0xFFFFFFFFull) cap = 0xFFFFFFFFull;
         heap_cap_ = static_cast<uint32_t>(cap);
         heap_blocks_.clear();
+        refresh_mem_base();
         return heap_cap_ > heap_base_;
     }
 
@@ -518,6 +761,7 @@ private:
         if (memory_bytes_ + pages * page_bytes_ > heap_cap_) return false;
         if (!wasm_runtime_enlarge_memory(instance_, pages)) return false;
         memory_bytes_ += static_cast<uint32_t>(pages * page_bytes_);
+        refresh_mem_base();
         return true;
     }
 
@@ -623,14 +867,12 @@ private:
 
     void set_out_len(uint32_t value) {
         if (!instance_ || !out_len_offset_) return;
-        *reinterpret_cast<uint32_t*>(
-            wasm_runtime_addr_app_to_native(instance_, out_len_offset_)) = value;
+        *reinterpret_cast<uint32_t*>(mem_ptr(out_len_offset_)) = value;
     }
 
     uint32_t out_len() const {
         if (!instance_ || !out_len_offset_) return 0;
-        return *reinterpret_cast<const uint32_t*>(
-            wasm_runtime_addr_app_to_native(instance_, out_len_offset_));
+        return *reinterpret_cast<const uint32_t*>(mem_ptr(out_len_offset_));
     }
 
     uint32_t call_u32(wasm_function_inst_t func) {
@@ -680,6 +922,7 @@ private:
     uint64_t out_offset_ = 0;
     uint64_t out_len_offset_ = 0;
     uint32_t out_cap_ = 0;
+    uint8_t* native_mem_base_ = nullptr;
 
     uint64_t session_id_ = 0;
     bool secure_ = false;
@@ -965,6 +1208,10 @@ uint32_t h_log(wasm_exec_env_t env, uint32_t level, const char* tag,
 uint64_t h_time(wasm_exec_env_t env, uint32_t kind) {
     WasmInstance* self = own(env);
     if (!self) return 0;
+    uint64_t val = 0;
+    const pime_status dst = self->time_query_direct(kind, &val);
+    if (dst == PIME_OK) return val;
+    if (dst != PIME_UNSUPPORTED) return 0;
     Value request = Value::map_v();
     request.set("kind", Value::uint_v(kind));
     Value result;
@@ -1175,6 +1422,13 @@ uint32_t h_workspace(wasm_exec_env_t env, const uint8_t* op, const uint8_t* in,
 uint32_t h_store(wasm_exec_env_t env, const uint8_t* op, const uint8_t* in,
                  uint32_t in_len, uint8_t* out, uint32_t cap,
                  uint32_t* out_len) {
+    WasmInstance* self = own(env);
+    if (self && op) {
+        bool handled = false;
+        const pime_status st =
+            self->store_direct(*op, in, in_len, out, cap, out_len, &handled);
+        if (handled) return st;
+    }
     return forward_op(env, HostKind::Store, op, in, in_len, out, cap, out_len);
 }
 uint32_t h_asset(wasm_exec_env_t env, const uint8_t* op, const uint8_t* in,

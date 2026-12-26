@@ -31,6 +31,8 @@ std::string trim_line(std::string_view line) {
 
 PackageManager::PackageManager(PackageConfig config) : config_(std::move(config)) {}
 
+PackageManager::~PackageManager() { save_hash_cache(); }
+
 bool PackageManager::hash_cache_enabled() const {
     return !config_.cache_dir.empty() && !config_.strict_signature;
 }
@@ -198,7 +200,6 @@ pime_status PackageManager::scan(const std::string& dir, codec::Package* out) co
     }
     package.code_hash = codec::compute_code_hash(package);
     package.valid = true;
-    save_hash_cache();
     *out = std::move(package);
     return PIME_OK;
 }

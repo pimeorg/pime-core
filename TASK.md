@@ -1,5 +1,17 @@
 # TASK
 
+## 本轮：内核与运行时极限低延迟优化（2026-12-27）
+
+环境：Windows 11 / MinGW Release + MSVC Ninja / WAMR + Lua 5.4。
+需求：用户反馈项目延迟过高，要求极限优化内核及其插件链路使其几乎无性能损失，同时严格遵守公共 ABI 不变、插件隔离与零业务侵入原则。
+
+- [x] `Workspace` 原始 CBOR 键值缓存（`set_raw` 跳过未变更写回，`encode_snapshot` 小键置前、大数组置尾零重编码扁平拼接）
+- [x] `Store` 增量字节配额统计、`lower_bound` 有序前缀扫描与 `save_locked` 直接 CBOR 序列化
+- [x] `Core` 零拷贝 `process_view()`、`workspace` 置根帧末位、`Session::state_wire` 原始 CBOR 透传、`ingest_output_raw()` 零堆分配提取、复用帧缓冲
+- [x] `HostBridge` / `WasmInstance` / `LuaInstance` 直通快速路径（`time_query`、`store_*_direct`、缓存 `native_mem_base_`、Lua 注册表引用缓存与 `workspace`/`context`/`config` 惰性元表解码）
+- [x] `PackageManager` 哈希缓存改为代激活/析构统一落盘（避免启动扫描 21 次写盘）
+- [x] 验证：`include/pime/` 零变更、`pime_tests` 全部通过、9,009 次插件调用内核总开销降至 ~51 ms（~5.7 μs/次）
+
 ## 本轮：插件动态内存（2026-12-05）
 
 环境：Windows 11 / pime-win。用户要求插件自管理内存：core 提供分配 API，

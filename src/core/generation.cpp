@@ -550,6 +550,7 @@ pime_status Core::generation_activate(uint64_t generation) {
     }
 
     active_generation_ = generation;
+    if (packages_) packages_->flush_hash_cache();
     return PIME_OK;
 }
 

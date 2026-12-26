@@ -87,7 +87,7 @@ struct Session {
     std::string strip;
     bool focused = true;
     bool secure = false;
-    std::map<std::string, codec::Value> state;
+    std::map<std::string, std::vector<uint8_t>> state_wire;
     std::map<std::string, uint32_t> state_schema;
 };
 
@@ -248,6 +248,22 @@ public:
                            uint64_t handle, uint32_t offset, uint32_t len,
                            void* dst, uint32_t cap,
                            uint32_t* out_len) override;
+    pime_status time_query(const host::HostCallContext& context, uint32_t kind,
+                           uint64_t* out) override;
+    pime_status store_get_direct(const host::HostCallContext& context,
+                                 std::string_view key, std::string* value,
+                                 bool* found) override;
+    pime_status store_set_direct(const host::HostCallContext& context,
+                                 std::string_view key,
+                                 std::string value) override;
+    pime_status store_del_direct(const host::HostCallContext& context,
+                                 std::string_view key, bool* deleted) override;
+    pime_status store_scan_direct(
+        const host::HostCallContext& context, std::string_view prefix,
+        uint32_t limit,
+        std::vector<std::pair<std::string, std::string>>* out) override;
+    pime_status store_flush_direct(
+        const host::HostCallContext& context) override;
 
     void pump();
 
@@ -267,6 +283,10 @@ private:
                               codec::Value& output,
                               cap::Workspace* workspace, bool* handled,
                               std::vector<codec::Value>* commands);
+    pime_status ingest_output_raw(Session* session, const ChainItem& item,
+                                  const uint8_t* data, size_t len,
+                                  cap::Workspace* workspace, bool* handled,
+                                  std::vector<codec::Value>* commands);
     pime_status apply_commands(Session* session,
                                const std::vector<codec::Value>& commands);
     pime_status apply_command(Session* session, const codec::Value& command);
@@ -358,6 +378,10 @@ private:
     std::atomic<bool> wake_pending_{false};
 
     cap::Workspace* active_workspace_ = nullptr;
+    std::vector<uint8_t> frame_input_buf_;
+    std::vector<uint8_t> frame_output_buf_;
+    std::vector<uint8_t> frame_event_wire_;
+    std::vector<uint8_t> frame_ws_wire_;
     bool paused_ = false;
     bool secure_mode_ = false;
 };

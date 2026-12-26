@@ -1,6 +1,17 @@
 # pime-core 进度
 
-更新：2026-11-13
+更新：2026-12-27
+
+## 内核与运行时极限低延迟优化（2026-12-27）
+
+- **背景与需求**：Windows 11（MinGW Release / MSVC Ninja / WAMR / Lua 5.4）环境下用户反馈延迟偏高，要求极限优化内核与插件链路开销。
+- **核心改动**：
+  - `Workspace`（`src/capabilities/workspace/workspace.{hpp,cpp}`）：按已编码原始 CBOR 保存 `key_wire`/`val_wire`，`set_raw` 跳过无变化写入；`encode_snapshot` 将 ≤64 B 小键前置、大数组置尾，直接 `memcpy` 拼接，避免全表反复重建 `codec::Value`。
+  - `Store`（`src/capabilities/store/store.{hpp,cpp}`）：维护增量 `used_bytes`，`scan()` 改 `lower_bound` 有序前缀查找，`save_locked()` 直接流式写 CBOR。
+  - `Core`（`src/core/core.{hpp,cpp}`、`src/host/plugin_instance.hpp`）：新增 `process_view()` 零拷贝输出，将 `workspace` 移至根帧最后一位（第 12 键）使插件 O(1) 切取；`Session::state_wire` 保留原始 CBOR 字节；`ingest_output_raw()` 原地解析输出帧零堆分配。
+  - 运行时与能力直通（`src/host/host_ops.hpp`、`src/core/host_bridge.cpp`、`src/host/wasm/wasm_instance.cpp`、`src/host/lua/lua_instance.cpp`）：为 `time` 和 `store.{get,set,del,scan,flush}` 建立无 CBOR 直通虚函数快路径；WASM 缓存 `native_mem_base_`；Lua 缓存注册表引用并对 `workspace`/`context`/`config` 启用惰性元表按需解码。
+  - 启动优化（`src/host/package.{hpp,cpp}`、`src/core/generation.cpp`）：`plugin-hash-cache.txt` 改为在 `generation_activate` 与 `~PackageManager()` 统一落盘，消除启动阶段 21 次重复写盘。
+- **验证**：`include/pime/` C ABI 零改动、非 `src/platform/` 目录零平台宏；MinGW `pime_tests` 1/1（0.80 s）及 `pime-win` 7/7 端到端测试全绿；整链 9,009 次插件调用下内核总开销降至 ~51 ms（~5.7 μs/call）。
 
 ## 环境与需求
 

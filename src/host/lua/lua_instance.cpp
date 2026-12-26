@@ -71,6 +71,22 @@ public:
             lua_pop(state_, 1);
             return PIME_CORRUPT;
         }
+        lua_getfield(state_, -1, "process");
+        if (lua_isfunction(state_, -1))
+            ref_process_ = luaL_ref(state_, LUA_REGISTRYINDEX);
+        else
+            lua_pop(state_, 1);
+        lua_getfield(state_, -1, "on_event");
+        if (lua_isfunction(state_, -1))
+            ref_on_event_ = luaL_ref(state_, LUA_REGISTRYINDEX);
+        else
+            lua_pop(state_, 1);
+
+        lua_createtable(state_, 0, 1);
+        lua_pushcfunction(state_, &LuaInstance::lazy_input_index);
+        lua_setfield(state_, -2, "__index");
+        ref_lazy_mt_ = luaL_ref(state_, LUA_REGISTRYINDEX);
+
         lua_getfield(state_, -1, "init");
         if (lua_isfunction(state_, -1)) {
             lua_remove(state_, -2);
@@ -124,6 +140,11 @@ public:
         }
         lua_close(state_);
         state_ = nullptr;
+        ref_process_ = LUA_NOREF;
+        ref_on_event_ = LUA_NOREF;
+        ref_lazy_mt_ = LUA_NOREF;
+        ref_frame_config_ = LUA_NOREF;
+        cached_cfg_wire_.clear();
     }
 
     bool alive() const override { return state_ != nullptr; }
@@ -388,18 +409,47 @@ private:
                     return false;
                 lua_createtable(L, 0, static_cast<int>(arg));
                 for (uint64_t i = 0; i < arg; ++i) {
-                    if (root_owner && depth == 0 && end - *pp >= 10 &&
-                        (*pp)[0] == 0x69 &&
-                        std::memcmp(*pp + 1, "workspace", 9) == 0) {
-                        *pp += 10;
-                        const uint8_t* ws_start = *pp;
-                        if (!cbor_skip_item(pp, end, depth + 1)) {
-                            lua_pop(L, 1);
-                            return false;
+                    if (root_owner && depth == 0 && *pp < end) {
+                        const uint8_t b0 = (*pp)[0];
+                        if (b0 == 0x69 && end - *pp >= 10 &&
+                            std::memcmp(*pp + 1, "workspace", 9) == 0) {
+                            *pp += 10;
+                            const uint8_t* ws_start = *pp;
+                            if (i + 1 == arg) {
+                                /* workspace is the last key: O(1) slice! */
+                                *pp = end;
+                            } else if (!cbor_skip_item(pp, end, depth + 1)) {
+                                lua_pop(L, 1);
+                                return false;
+                            }
+                            root_owner->ws_slice_start_ = ws_start;
+                            root_owner->ws_slice_end_ = *pp;
+                            continue;
                         }
-                        root_owner->ws_slice_start_ = ws_start;
-                        root_owner->ws_slice_end_ = *pp;
-                        continue;
+                        if (b0 == 0x67 && end - *pp >= 8 &&
+                            std::memcmp(*pp + 1, "context", 7) == 0) {
+                            *pp += 8;
+                            const uint8_t* ctx_start = *pp;
+                            if (!cbor_skip_item(pp, end, depth + 1)) {
+                                lua_pop(L, 1);
+                                return false;
+                            }
+                            root_owner->ctx_slice_start_ = ctx_start;
+                            root_owner->ctx_slice_end_ = *pp;
+                            continue;
+                        }
+                        if (b0 == 0x66 && end - *pp >= 7 &&
+                            std::memcmp(*pp + 1, "config", 6) == 0) {
+                            *pp += 7;
+                            const uint8_t* cfg_start = *pp;
+                            if (!cbor_skip_item(pp, end, depth + 1)) {
+                                lua_pop(L, 1);
+                                return false;
+                            }
+                            root_owner->cfg_slice_start_ = cfg_start;
+                            root_owner->cfg_slice_end_ = *pp;
+                            continue;
+                        }
                     }
                     if (!cbor_push_lua(L, pp, end, depth + 1)) {
                         lua_pop(L, 1);
@@ -411,10 +461,18 @@ private:
                     }
                     lua_rawset(L, -3);
                 }
-                if (root_owner && depth == 0 && root_owner->ws_slice_start_) {
-                    lua_createtable(L, 0, 1);
-                    lua_pushcfunction(L, &LuaInstance::lazy_input_index);
-                    lua_setfield(L, -2, "__index");
+                if (root_owner && depth == 0 &&
+                    (root_owner->ws_slice_start_ ||
+                     root_owner->ctx_slice_start_ ||
+                     root_owner->cfg_slice_start_)) {
+                    if (root_owner->ref_lazy_mt_ != LUA_NOREF) {
+                        lua_rawgeti(L, LUA_REGISTRYINDEX,
+                                    root_owner->ref_lazy_mt_);
+                    } else {
+                        lua_createtable(L, 0, 1);
+                        lua_pushcfunction(L, &LuaInstance::lazy_input_index);
+                        lua_setfield(L, -2, "__index");
+                    }
                     lua_setmetatable(L, -2);
                 }
                 return true;
@@ -429,21 +487,56 @@ private:
     static int lazy_input_index(lua_State* L) {
         size_t klen = 0;
         const char* k = lua_tolstring(L, 2, &klen);
-        if (!k || klen != 9 || std::memcmp(k, "workspace", 9) != 0) {
+        if (!k) {
             lua_pushnil(L);
             return 1;
         }
         LuaInstance* self = self_of(L);
-        if (!self || !self->ws_slice_start_) {
-            lua_newtable(L);
+        if (!self) {
+            lua_pushnil(L);
             return 1;
         }
-        const uint8_t* p = self->ws_slice_start_;
-        const uint8_t* e = self->ws_slice_end_;
-        self->ws_slice_start_ = nullptr;
-        self->ws_slice_end_ = nullptr;
-        if (!cbor_push_lua(L, &p, e, 1) || p != e) {
+        const uint8_t* p = nullptr;
+        const uint8_t* e = nullptr;
+        bool is_cfg = false;
+        if (klen == 9 && std::memcmp(k, "workspace", 9) == 0) {
+            p = self->ws_slice_start_;
+            e = self->ws_slice_end_;
+            self->ws_slice_start_ = nullptr;
+            self->ws_slice_end_ = nullptr;
+        } else if (klen == 7 && std::memcmp(k, "context", 7) == 0) {
+            p = self->ctx_slice_start_;
+            e = self->ctx_slice_end_;
+            self->ctx_slice_start_ = nullptr;
+            self->ctx_slice_end_ = nullptr;
+        } else if (klen == 6 && std::memcmp(k, "config", 6) == 0) {
+            p = self->cfg_slice_start_;
+            e = self->cfg_slice_end_;
+            self->cfg_slice_start_ = nullptr;
+            self->cfg_slice_end_ = nullptr;
+            is_cfg = true;
+        } else {
+            lua_pushnil(L);
+            return 1;
+        }
+        if (!p || p >= e) {
             lua_newtable(L);
+        } else if (is_cfg && self->ref_frame_config_ != LUA_NOREF &&
+                   static_cast<size_t>(e - p) == self->cached_cfg_wire_.size() &&
+                   std::memcmp(p, self->cached_cfg_wire_.data(),
+                               self->cached_cfg_wire_.size()) == 0) {
+            lua_rawgeti(L, LUA_REGISTRYINDEX, self->ref_frame_config_);
+        } else {
+            const uint8_t* start = p;
+            if (!cbor_push_lua(L, &p, e, 1) || p != e) {
+                lua_newtable(L);
+            } else if (is_cfg) {
+                if (self->ref_frame_config_ != LUA_NOREF)
+                    luaL_unref(L, LUA_REGISTRYINDEX, self->ref_frame_config_);
+                lua_pushvalue(L, -1);
+                self->ref_frame_config_ = luaL_ref(L, LUA_REGISTRYINDEX);
+                self->cached_cfg_wire_.assign(start, e);
+            }
         }
         lua_pushvalue(L, 2);
         lua_pushvalue(L, -2);
@@ -575,30 +668,44 @@ private:
     pime_status call_output(const char* name, const uint8_t* in,
                             uint32_t in_len, std::vector<uint8_t>* out) {
         if (!state_) return PIME_CLOSED;
-        lua_getglobal(state_, "pime");
-        if (!lua_istable(state_, -1)) {
-            lua_pop(state_, 1);
-            return PIME_CORRUPT;
+        const int cached_ref =
+            (std::strcmp(name, "process") == 0) ? ref_process_
+            : (std::strcmp(name, "on_event") == 0) ? ref_on_event_
+                                                   : LUA_NOREF;
+        if (cached_ref != LUA_NOREF) {
+            lua_rawgeti(state_, LUA_REGISTRYINDEX, cached_ref);
+        } else {
+            lua_getglobal(state_, "pime");
+            if (!lua_istable(state_, -1)) {
+                lua_pop(state_, 1);
+                return PIME_CORRUPT;
+            }
+            lua_getfield(state_, -1, name);
+            if (!lua_isfunction(state_, -1)) {
+                lua_pop(state_, 2);
+                return PIME_UNSUPPORTED;
+            }
+            lua_remove(state_, -2);
         }
-        lua_getfield(state_, -1, name);
-        if (!lua_isfunction(state_, -1)) {
-            lua_pop(state_, 2);
-            return PIME_UNSUPPORTED;
-        }
-        lua_remove(state_, -2);
         ws_slice_start_ = nullptr;
         ws_slice_end_ = nullptr;
+        ctx_slice_start_ = nullptr;
+        ctx_slice_end_ = nullptr;
+        cfg_slice_start_ = nullptr;
+        cfg_slice_end_ = nullptr;
         const uint8_t* p = in;
         const uint8_t* end = in ? (in + in_len) : nullptr;
         if (!p || !cbor_push_lua(state_, &p, end, 0, this) || p != end) {
-            ws_slice_start_ = nullptr;
-            ws_slice_end_ = nullptr;
+            ws_slice_start_ = ws_slice_end_ = nullptr;
+            ctx_slice_start_ = ctx_slice_end_ = nullptr;
+            cfg_slice_start_ = cfg_slice_end_ = nullptr;
             lua_pop(state_, 1);
             return PIME_CORRUPT;
         }
         const bool ok = protected_call(1, 1);
-        ws_slice_start_ = nullptr;
-        ws_slice_end_ = nullptr;
+        ws_slice_start_ = ws_slice_end_ = nullptr;
+        ctx_slice_start_ = ctx_slice_end_ = nullptr;
+        cfg_slice_start_ = cfg_slice_end_ = nullptr;
         if (!ok) return PIME_CORRUPT;
         if (!lua_istable(state_, -1)) {
             lua_pop(state_, 1);
@@ -831,6 +938,15 @@ private:
     uint32_t host_caps_ = 0;
     const uint8_t* ws_slice_start_ = nullptr;
     const uint8_t* ws_slice_end_ = nullptr;
+    const uint8_t* ctx_slice_start_ = nullptr;
+    const uint8_t* ctx_slice_end_ = nullptr;
+    const uint8_t* cfg_slice_start_ = nullptr;
+    const uint8_t* cfg_slice_end_ = nullptr;
+    int ref_process_ = LUA_NOREF;
+    int ref_on_event_ = LUA_NOREF;
+    int ref_lazy_mt_ = LUA_NOREF;
+    int ref_frame_config_ = LUA_NOREF;
+    std::vector<uint8_t> cached_cfg_wire_;
 };
 
 }  // namespace
@@ -907,6 +1023,22 @@ int LuaInstance::l_workspace_get(lua_State* L) {
 
 int LuaInstance::l_store_set(lua_State* L) {
     LuaInstance* self = require(L);
+    if (lua_type(L, 1) == LUA_TSTRING && lua_type(L, 2) == LUA_TSTRING) {
+        size_t klen = 0, vlen = 0;
+        const char* k = lua_tolstring(L, 1, &klen);
+        const char* v = lua_tolstring(L, 2, &vlen);
+        const pime_status st = self->bridge_->store_set_direct(
+            self->context(), std::string_view(k, klen), std::string(v, vlen));
+        if (st != PIME_UNSUPPORTED) {
+            if (st != PIME_OK) {
+                lua_pushnil(L);
+                lua_pushstring(L, status_name(st));
+                return 2;
+            }
+            lua_newtable(L);
+            return 1;
+        }
+    }
     Value request = Value::map_v();
     request.set("key", string_field(L, 1));
     request.set("value", to_value(L, 2));
@@ -919,6 +1051,27 @@ int LuaInstance::l_store_set(lua_State* L) {
 
 int LuaInstance::l_store_get(lua_State* L) {
     LuaInstance* self = require(L);
+    if (lua_type(L, 1) == LUA_TSTRING) {
+        size_t klen = 0;
+        const char* k = lua_tolstring(L, 1, &klen);
+        std::string val;
+        bool found = false;
+        const pime_status st = self->bridge_->store_get_direct(
+            self->context(), std::string_view(k, klen), &val, &found);
+        if (st != PIME_UNSUPPORTED) {
+            if (st != PIME_OK) {
+                lua_pushnil(L);
+                lua_pushstring(L, status_name(st));
+                return 2;
+            }
+            if (!found) {
+                lua_pushnil(L);
+                return 1;
+            }
+            lua_pushlstring(L, val.data(), val.size());
+            return 1;
+        }
+    }
     Value request = Value::map_v();
     request.set("key", string_field(L, 1));
     Value result;
@@ -937,6 +1090,24 @@ int LuaInstance::l_store_get(lua_State* L) {
 
 int LuaInstance::l_store_delete(lua_State* L) {
     LuaInstance* self = require(L);
+    if (lua_type(L, 1) == LUA_TSTRING) {
+        size_t klen = 0;
+        const char* k = lua_tolstring(L, 1, &klen);
+        bool deleted = false;
+        const pime_status st = self->bridge_->store_del_direct(
+            self->context(), std::string_view(k, klen), &deleted);
+        if (st != PIME_UNSUPPORTED) {
+            if (st != PIME_OK) {
+                lua_pushnil(L);
+                lua_pushstring(L, status_name(st));
+                return 2;
+            }
+            lua_createtable(L, 0, 1);
+            lua_pushboolean(L, deleted ? 1 : 0);
+            lua_setfield(L, -2, "deleted");
+            return 1;
+        }
+    }
     Value request = Value::map_v();
     request.set("key", string_field(L, 1));
     Value result;
@@ -1011,6 +1182,16 @@ int LuaInstance::l_store_quota(lua_State* L) {
 
 int LuaInstance::l_store_flush(lua_State* L) {
     LuaInstance* self = require(L);
+    const pime_status dst = self->bridge_->store_flush_direct(self->context());
+    if (dst != PIME_UNSUPPORTED) {
+        if (dst != PIME_OK) {
+            lua_pushnil(L);
+            lua_pushstring(L, status_name(dst));
+            return 2;
+        }
+        lua_pushboolean(L, 1);
+        return 1;
+    }
     Value request = Value::map_v();
     Value result;
     const pime_status status = self->invoke_value(
@@ -1127,6 +1308,17 @@ int LuaInstance::l_time(lua_State* L) {
     LuaInstance* self = require(L);
     const uint32_t kind =
         static_cast<uint32_t>(lua_tointeger(L, lua_upvalueindex(1)));
+    uint64_t val = 0;
+    const pime_status dst = self->bridge_->time_query(self->context(), kind, &val);
+    if (dst != PIME_UNSUPPORTED) {
+        if (dst != PIME_OK) {
+            lua_pushnil(L);
+            lua_pushstring(L, status_name(dst));
+            return 2;
+        }
+        lua_pushinteger(L, static_cast<lua_Integer>(val));
+        return 1;
+    }
     Value request = Value::map_v();
     request.set("kind", Value::uint_v(kind));
     Value result;

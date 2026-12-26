@@ -5,6 +5,8 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace pime::cap {
@@ -166,6 +168,52 @@ public:
         (void)dst;
         (void)cap;
         (void)out_len;
+        return PIME_UNSUPPORTED;
+    }
+
+    /* Direct zero-CBOR capability fast paths for WASM/Lua runtimes. */
+    virtual pime_status time_query(const HostCallContext& context,
+                                   uint32_t kind, uint64_t* out) {
+        (void)context;
+        (void)kind;
+        (void)out;
+        return PIME_UNSUPPORTED;
+    }
+    virtual pime_status store_get_direct(const HostCallContext& context,
+                                         std::string_view key,
+                                         std::string* value, bool* found) {
+        (void)context;
+        (void)key;
+        (void)value;
+        (void)found;
+        return PIME_UNSUPPORTED;
+    }
+    virtual pime_status store_set_direct(const HostCallContext& context,
+                                         std::string_view key,
+                                         std::string value) {
+        (void)context;
+        (void)key;
+        (void)value;
+        return PIME_UNSUPPORTED;
+    }
+    virtual pime_status store_del_direct(const HostCallContext& context,
+                                         std::string_view key, bool* deleted) {
+        (void)context;
+        (void)key;
+        (void)deleted;
+        return PIME_UNSUPPORTED;
+    }
+    virtual pime_status store_scan_direct(
+        const HostCallContext& context, std::string_view prefix, uint32_t limit,
+        std::vector<std::pair<std::string, std::string>>* out) {
+        (void)context;
+        (void)prefix;
+        (void)limit;
+        (void)out;
+        return PIME_UNSUPPORTED;
+    }
+    virtual pime_status store_flush_direct(const HostCallContext& context) {
+        (void)context;
         return PIME_UNSUPPORTED;
     }
 };

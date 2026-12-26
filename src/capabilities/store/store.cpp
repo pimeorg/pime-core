@@ -83,19 +83,57 @@ Store::Namespace* Store::load_locked(const PluginCapContext& ctx) {
         if (kv.first.type != codec::Type::Text) continue;
         if (kv.second.type == codec::Type::Text ||
             kv.second.type == codec::Type::Bytes) {
-            ns.data[kv.first.text] = kv.second.text;
+            auto [ins, ok] = ns.data.insert_or_assign(kv.first.text, kv.second.text);
+            (void)ins;
+            (void)ok;
         }
     }
+    ns.used_bytes = usage(ns);
     return &ns;
 }
+
+namespace {
+
+void cbor_head(std::vector<uint8_t>* out, uint8_t major, uint64_t v) {
+    const uint8_t m = static_cast<uint8_t>(major << 5);
+    if (v < 24) {
+        out->push_back(static_cast<uint8_t>(m | v));
+    } else if (v <= 0xff) {
+        out->push_back(static_cast<uint8_t>(m | 24));
+        out->push_back(static_cast<uint8_t>(v));
+    } else if (v <= 0xffff) {
+        out->push_back(static_cast<uint8_t>(m | 25));
+        out->push_back(static_cast<uint8_t>(v >> 8));
+        out->push_back(static_cast<uint8_t>(v));
+    } else {
+        out->push_back(static_cast<uint8_t>(m | 26));
+        for (int s = 24; s >= 0; s -= 8)
+            out->push_back(static_cast<uint8_t>(v >> s));
+    }
+}
+
+void cbor_str(std::vector<uint8_t>* out, uint8_t major,
+              const std::string& s) {
+    cbor_head(out, major, s.size());
+    if (!s.empty()) {
+        const size_t off = out->size();
+        out->resize(off + s.size());
+        std::memcpy(out->data() + off, s.data(), s.size());
+    }
+}
+
+}  // namespace
 
 pime_status Store::save_locked(const PluginCapContext& ctx, Namespace& ns) {
     if (key_.size() != 32) return PIME_DENIED;
     if (!crypto::have_aead()) return PIME_UNSUPPORTED;
-    codec::Value root = codec::Value::map_v();
-    for (const auto& kv : ns.data) root.set(kv.first, codec::Value::bytes(kv.second));
     std::vector<uint8_t> plaintext;
-    codec::encode(root, &plaintext);
+    plaintext.reserve(ns.used_bytes + ns.data.size() * 6 + 16);
+    cbor_head(&plaintext, 5, ns.data.size());
+    for (const auto& kv : ns.data) {
+        cbor_str(&plaintext, 3, kv.first);
+        cbor_str(&plaintext, 2, kv.second);
+    }
 
     std::vector<uint8_t> nonce(12);
     pime_status st = crypto::random_bytes(nonce.data(), nonce.size());
@@ -155,10 +193,11 @@ pime_status Store::set(const PluginCapContext& ctx, const std::string& key,
     auto it = ns->data.find(key);
     if (it != ns->data.end() && it->second == value) return PIME_OK;
     uint64_t limit = static_cast<uint64_t>(ctx.limits.store_mb) * 1024 * 1024;
-    uint64_t after = usage(*ns);
+    uint64_t after = ns->used_bytes;
     if (it != ns->data.end()) after -= key.size() + it->second.size();
     after += key.size() + value.size();
     if (limit > 0 && after > limit) return PIME_FULL;
+    ns->used_bytes = after;
     ns->data[key] = std::move(value);
     ns->dirty = true;
     return PIME_OK;
@@ -170,8 +209,16 @@ pime_status Store::del(const PluginCapContext& ctx, const std::string& key,
     if (key_.size() != 32) return PIME_DENIED;
     std::lock_guard<std::mutex> lock(mutex_);
     Namespace* ns = load_locked(ctx);
-    *deleted = ns->data.erase(key) != 0;
-    if (*deleted) ns->dirty = true;
+    auto it = ns->data.find(key);
+    if (it == ns->data.end()) {
+        *deleted = false;
+        return PIME_OK;
+    }
+    const uint64_t sub = it->first.size() + it->second.size();
+    ns->used_bytes = ns->used_bytes >= sub ? ns->used_bytes - sub : 0;
+    ns->data.erase(it);
+    *deleted = true;
+    ns->dirty = true;
     return PIME_OK;
 }
 
@@ -191,6 +238,7 @@ pime_status Store::batch(const PluginCapContext& ctx,
     uint64_t limit = static_cast<uint64_t>(ctx.limits.store_mb) * 1024 * 1024;
     if (limit > 0 && after > limit) return PIME_FULL;
     ns->data = std::move(next);
+    ns->used_bytes = after;
     ns->dirty = true;
     return PIME_OK;
 }
@@ -203,9 +251,15 @@ pime_status Store::scan(const PluginCapContext& ctx, const std::string& prefix,
     std::lock_guard<std::mutex> lock(mutex_);
     Namespace* ns = load_locked(ctx);
     out->clear();
-    for (const auto& kv : ns->data) {
-        if (!prefix.empty() && kv.first.rfind(prefix, 0) != 0) continue;
-        out->emplace_back(kv.first, kv.second);
+    auto it = prefix.empty() ? ns->data.begin() : ns->data.lower_bound(prefix);
+    const size_t plen = prefix.size();
+    for (; it != ns->data.end(); ++it) {
+        if (plen > 0 &&
+            (it->first.size() < plen ||
+             std::memcmp(it->first.data(), prefix.data(), plen) != 0)) {
+            break;
+        }
+        out->emplace_back(it->first, it->second);
         if (limit != 0 && out->size() >= limit) break;
     }
     return PIME_OK;
@@ -217,7 +271,7 @@ pime_status Store::quota(const PluginCapContext& ctx, uint64_t* used,
     if (key_.size() != 32) return PIME_DENIED;
     std::lock_guard<std::mutex> lock(mutex_);
     Namespace* ns = load_locked(ctx);
-    *used = usage(*ns);
+    *used = ns->used_bytes;
     *limit = static_cast<uint64_t>(ctx.limits.store_mb) * 1024 * 1024;
     return PIME_OK;
 }

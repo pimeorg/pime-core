@@ -213,6 +213,59 @@ pime_status Core::asset_read(const host::HostCallContext& context,
     if (len == 0 || len > 4u * 1024u * 1024u) return PIME_INVALID;
     return assets_.read(handle, offset, len, dst, cap, out_len);
 }
+
+pime_status Core::time_query(const host::HostCallContext& context,
+                             uint32_t kind, uint64_t* out) {
+    if (!context.caps || !out) return PIME_INVALID;
+    if (!permission_.allowed(context.alias, "time")) return PIME_DENIED;
+    if (kind > 2) return PIME_INVALID;
+    *out = cap::time_query(kind);
+    return PIME_OK;
+}
+
+pime_status Core::store_get_direct(const host::HostCallContext& context,
+                                   std::string_view key, std::string* value,
+                                   bool* found) {
+    if (!context.caps || !value || !found) return PIME_INVALID;
+    if (!permission_.allowed(context.alias, "store.kv") || !store_)
+        return PIME_DENIED;
+    return store_->get(*context.caps, std::string(key), value, found);
+}
+
+pime_status Core::store_set_direct(const host::HostCallContext& context,
+                                   std::string_view key, std::string value) {
+    if (!context.caps) return PIME_INVALID;
+    if (!permission_.allowed(context.alias, "store.kv") || !store_ ||
+        context.secure)
+        return PIME_DENIED;
+    return store_->set(*context.caps, std::string(key), std::move(value));
+}
+
+pime_status Core::store_del_direct(const host::HostCallContext& context,
+                                   std::string_view key, bool* deleted) {
+    if (!context.caps || !deleted) return PIME_INVALID;
+    if (!permission_.allowed(context.alias, "store.kv") || !store_ ||
+        context.secure)
+        return PIME_DENIED;
+    return store_->del(*context.caps, std::string(key), deleted);
+}
+
+pime_status Core::store_scan_direct(
+    const host::HostCallContext& context, std::string_view prefix,
+    uint32_t limit, std::vector<std::pair<std::string, std::string>>* out) {
+    if (!context.caps || !out) return PIME_INVALID;
+    if (!permission_.allowed(context.alias, "store.kv") || !store_)
+        return PIME_DENIED;
+    if (limit == 0 || limit > 10000) limit = 10000;
+    return store_->scan(*context.caps, std::string(prefix), limit, out);
+}
+
+pime_status Core::store_flush_direct(const host::HostCallContext& context) {
+    if (!context.caps) return PIME_INVALID;
+    if (!permission_.allowed(context.alias, "store.kv") || !store_)
+        return PIME_DENIED;
+    return store_->flush(*context.caps);
+}
 pime_status Core::invoke(const host::HostCallContext& context,
                          host::HostKind kind, uint8_t op, const uint8_t* in,
                          uint32_t in_len, std::vector<uint8_t>* out) {
@@ -1127,11 +1180,11 @@ pime_status Core::invoke(const host::HostCallContext& context,
         }
         case host::HostKind::Time: {
             if (!allowed("time")) return deny();
-            uint64_t kind = uint_field(request, "kind");
-            if (kind > 2) return reply(PIME_INVALID, Value::null());
+            uint64_t time_kind = uint_field(request, "kind");
+            if (time_kind > 2) return reply(PIME_INVALID, Value::null());
             Value result = make_map();
             result.set("value", Value::uint_v(cap::time_query(
-                                   static_cast<uint32_t>(kind))));
+                                   static_cast<uint32_t>(time_kind))));
             return reply(PIME_OK, std::move(result));
         }
         case host::HostKind::Timer: {

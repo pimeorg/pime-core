@@ -7,11 +7,6 @@
 #include <cstring>
 #include <thread>
 
-#ifdef PIME_PROFILE_TIMING
-#include <chrono>
-#include <cstdio>
-#endif
-
 #include "capabilities/time/time.hpp"
 #include "platform/platform.hpp"
 
@@ -112,6 +107,79 @@ void append_raw_field(std::vector<uint8_t>* out, std::string_view key,
         std::memcpy(out->data() + off, raw.data(), raw.size());
     }
 }
+/* Zero-allocation raw-CBOR navigation helpers for parsing plugin outputs on
+ * the hot path without constructing codec::Value trees. */
+bool raw_read_head(const uint8_t** pp, const uint8_t* end, uint8_t* major,
+                   uint64_t* arg) {
+    if (*pp >= end) return false;
+    const uint8_t b = *(*pp)++;
+    *major = b >> 5;
+    const uint8_t info = b & 0x1F;
+    if (info < 24) {
+        *arg = info;
+        return true;
+    }
+    size_t extra = 0;
+    if (info == 24) extra = 1;
+    else if (info == 25) extra = 2;
+    else if (info == 26) extra = 4;
+    else if (info == 27) extra = 8;
+    else return false;
+    if (static_cast<size_t>(end - *pp) < extra) return false;
+    uint64_t v = 0;
+    for (size_t i = 0; i < extra; ++i) v = (v << 8) | (*pp)[i];
+    *pp += extra;
+    *arg = v;
+    return true;
+}
+
+bool raw_skip_item(const uint8_t** pp, const uint8_t* end, int depth = 0) {
+    if (depth > 64 || *pp >= end) return false;
+    const uint8_t b = *(*pp)++;
+    const uint8_t major = b >> 5;
+    const uint8_t info = b & 0x1F;
+    if (major == 7) {
+        if (info == 20 || info == 21 || info == 22) return true;
+        const size_t n =
+            (info == 25) ? 2 : ((info == 26) ? 4 : ((info == 27) ? 8 : 0));
+        if (!n || static_cast<size_t>(end - *pp) < n) return false;
+        *pp += n;
+        return true;
+    }
+    uint64_t arg = 0;
+    if (info < 24) {
+        arg = info;
+    } else {
+        size_t extra = 0;
+        if (info == 24) extra = 1;
+        else if (info == 25) extra = 2;
+        else if (info == 26) extra = 4;
+        else if (info == 27) extra = 8;
+        else return false;
+        if (static_cast<size_t>(end - *pp) < extra) return false;
+        for (size_t i = 0; i < extra; ++i) arg = (arg << 8) | (*pp)[i];
+        *pp += extra;
+    }
+    if (major == 0 || major == 1) return true;
+    if (major == 2 || major == 3) {
+        if (arg > static_cast<uint64_t>(end - *pp)) return false;
+        *pp += static_cast<size_t>(arg);
+        return true;
+    }
+    if (major == 4) {
+        for (uint64_t i = 0; i < arg; ++i)
+            if (!raw_skip_item(pp, end, depth + 1)) return false;
+        return true;
+    }
+    if (major == 5) {
+        for (uint64_t i = 0; i < arg * 2; ++i)
+            if (!raw_skip_item(pp, end, depth + 1)) return false;
+        return true;
+    }
+    if (major == 6) return raw_skip_item(pp, end, depth + 1);
+    return false;
+}
+
 uint32_t level_from_value(const Value& request) {
     uint64_t level = uint_field(request, "level", PIME_LOG_INFO);
     if (level > PIME_LOG_TRACE) level = PIME_LOG_TRACE;
@@ -339,10 +407,10 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
     const bool maybe_partial =
         !session->composition.empty() &&
         (is_candidate_event || (is_key_event && !plain_alpha_key));
-    std::map<std::string, Value> state_snapshot;
+    std::map<std::string, std::vector<uint8_t>> state_snapshot;
     std::map<std::string, uint32_t> schema_snapshot;
     if (depth == 0 && (maybe_precommit || maybe_partial)) {
-        state_snapshot = session->state;
+        state_snapshot = session->state_wire;
         schema_snapshot = session->state_schema;
     }
 
@@ -353,10 +421,18 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
 
     const bool strips_app = (ev_type == "context");
     const Value stripped_event = strips_app ? without_key(event, "app_id") : Value();
-    std::vector<uint8_t> event_wire;
+
+    std::vector<uint8_t> local_event_wire;
+    std::vector<uint8_t> local_ws_wire;
+    std::vector<uint8_t> local_input;
+    std::vector<uint8_t> local_output;
+    std::vector<uint8_t>& event_wire = (depth == 0) ? frame_event_wire_ : local_event_wire;
+    std::vector<uint8_t>& workspace_wire = (depth == 0) ? frame_ws_wire_ : local_ws_wire;
+    std::vector<uint8_t>& input = (depth == 0) ? frame_input_buf_ : local_input;
+    std::vector<uint8_t>& output = (depth == 0) ? frame_output_buf_ : local_output;
+
     std::vector<uint8_t> stripped_wire;
     codec::encode(event, &event_wire);
-    std::vector<uint8_t> workspace_wire;
     workspace.encode_snapshot(&workspace_wire);
 
     if (session->context_dirty || session->context_wire.empty()) {
@@ -364,15 +440,10 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
         session->context_dirty = false;
     }
 
-    const Value empty_state = make_map();
     const Value secure_value = Value::boolean_v(session->secure);
     const Value session_value = Value::uint_v(session->id);
     const Value host_caps_value = Value::uint_v(session->host_caps);
     const Value generation_value = Value::uint_v(generation->id);
-
-    std::vector<uint8_t> input;
-    std::vector<uint8_t> output;
-    input.reserve(workspace_wire.size() + 512);
 
     pime_status result = PIME_OK;
     for (auto& item : generation->chain) {
@@ -381,7 +452,7 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
         auto schema = session->state_schema.find(item.alias);
         if (schema != session->state_schema.end() &&
             schema->second != item.caps.state_schema) {
-            session->state.erase(item.alias);
+            session->state_wire.erase(item.alias);
             session->state_schema.erase(item.alias);
         }
 
@@ -391,29 +462,29 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
             codec::encode(stripped_event, &stripped_wire);
         const std::vector<uint8_t>& ev_wire =
             strip_app ? stripped_wire : event_wire;
-        auto state = session->state.find(item.alias);
-        const Value& state_value =
-            state != session->state.end() ? state->second : empty_state;
+        auto state_it = session->state_wire.find(item.alias);
 
         input.clear();
         if (input.capacity() < workspace_wire.size() + 512)
             input.reserve(workspace_wire.size() + 512);
+        /* Place "workspace" LAST in the root map so plugins that inspect
+         * event/state/context/config/composition never skip over large
+         * candidate arrays, and Frame::parse() grabs workspace in O(1). */
         input.push_back(0xAC); /* map(12) */
         append_raw_field(&input, "event", ev_wire);
-        if (state_value.is_map() && state_value.map.empty()) {
+        if (state_it == session->state_wire.end() || state_it->second.empty()) {
             append_key(&input, "state");
             input.push_back(0xA0);
         } else {
-            append_field(&input, "state", state_value);
+            append_raw_field(&input, "state", state_it->second);
         }
+        append_raw_field(&input, "context", session->context_wire);
         if (!item.config_wire.empty()) {
             append_raw_field(&input, "config", item.config_wire);
         } else {
             append_field(&input, "config",
                          generation->config.for_plugin(item.alias));
         }
-        append_raw_field(&input, "workspace", workspace_wire);
-        append_raw_field(&input, "context", session->context_wire);
         append_field(&input, "secure", secure_value);
         append_field(&input, "session", session_value);
         append_field(&input, "host_caps", host_caps_value);
@@ -425,24 +496,21 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
         }
         append_text_field(&input, "composition", session->composition);
         append_text_field(&input, "strip", session->strip);
+        append_raw_field(&input, "workspace", workspace_wire);
 
-        output.clear();
+        const uint8_t* out_ptr = nullptr;
+        uint32_t out_len = 0;
         item.instance->set_session(session->id, session->secure,
                                    session->host_caps);
-        pime_status status = item.instance->process(
-            input.data(), static_cast<uint32_t>(input.size()), &output);
+        pime_status status = item.instance->process_view(
+            input.data(), static_cast<uint32_t>(input.size()), &output,
+            &out_ptr, &out_len);
         if (status != PIME_OK) {
             result = status;
             break;
         }
-        Value decoded;
-        status = codec::decode(output.data(), output.size(), &decoded);
-        if (status != PIME_OK || !decoded.is_map()) {
-            result = PIME_CORRUPT;
-            break;
-        }
-        status = ingest_output(session, item, decoded, &workspace, handled,
-                               commands);
+        status = ingest_output_raw(session, item, out_ptr, out_len, &workspace,
+                                   handled, commands);
         if (status != PIME_OK) {
             result = status;
             break;
@@ -467,7 +535,7 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
             }
         }
         if (precommit) {
-            session->state = state_snapshot;
+            session->state_wire = state_snapshot;
             session->state_schema = schema_snapshot;
             commands->clear();
 
@@ -502,7 +570,7 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
             }
         }
         if (has_partial) {
-            session->state = state_snapshot;
+            session->state_wire = state_snapshot;
             session->state_schema = schema_snapshot;
             commands->clear();
 
@@ -529,10 +597,12 @@ pime_status Core::ingest_output(Session* session, const ChainItem& item,
             static_cast<uint64_t>(item.caps.limits.state_kb) * 1024ull;
         if (codec::encoded_size(*state) > limit) return PIME_FULL;
         if (state->is_map() && state->map.empty()) {
-            session->state.erase(item.alias);
+            session->state_wire.erase(item.alias);
             session->state_schema.erase(item.alias);
         } else {
-            session->state[item.alias] = std::move(*state);
+            std::vector<uint8_t> encoded;
+            codec::encode(*state, &encoded);
+            session->state_wire[item.alias] = std::move(encoded);
             session->state_schema[item.alias] = item.caps.state_schema;
         }
     }
@@ -561,6 +631,110 @@ pime_status Core::ingest_output(Session* session, const ChainItem& item,
             }
         }
     }
+    return PIME_OK;
+}
+
+pime_status Core::ingest_output_raw(Session* session, const ChainItem& item,
+                                    const uint8_t* data, size_t len,
+                                    cap::Workspace* workspace, bool* handled,
+                                    std::vector<Value>* commands) {
+    if (!data || len == 0) return PIME_CORRUPT;
+    const uint8_t* p = data;
+    const uint8_t* end = data + len;
+    uint8_t major = 0;
+    uint64_t pairs = 0;
+    if (!raw_read_head(&p, end, &major, &pairs) || major != 5)
+        return PIME_CORRUPT;
+
+    for (uint64_t i = 0; i < pairs; ++i) {
+        uint8_t kmajor = 0;
+        uint64_t klen = 0;
+        if (!raw_read_head(&p, end, &kmajor, &klen) ||
+            (kmajor != 3 && kmajor != 2) ||
+            klen > static_cast<uint64_t>(end - p))
+            return PIME_CORRUPT;
+        const std::string_view key(reinterpret_cast<const char*>(p),
+                                   static_cast<size_t>(klen));
+        p += static_cast<size_t>(klen);
+
+        const uint8_t* val_start = p;
+        if (key == "workspace") {
+            if (!workspace) {
+                if (!raw_skip_item(&p, end)) return PIME_CORRUPT;
+                continue;
+            }
+            uint8_t wmajor = 0;
+            uint64_t wpairs = 0;
+            if (!raw_read_head(&p, end, &wmajor, &wpairs)) return PIME_CORRUPT;
+            if (wmajor != 5) {
+                p = val_start;
+                if (!raw_skip_item(&p, end)) return PIME_CORRUPT;
+                continue;
+            }
+            for (uint64_t w = 0; w < wpairs; ++w) {
+                uint8_t wkm = 0;
+                uint64_t wkl = 0;
+                if (!raw_read_head(&p, end, &wkm, &wkl) ||
+                    wkl > static_cast<uint64_t>(end - p))
+                    return PIME_CORRUPT;
+                const std::string_view wkey(reinterpret_cast<const char*>(p),
+                                            static_cast<size_t>(wkl));
+                p += static_cast<size_t>(wkl);
+                const uint8_t* wv_start = p;
+                if (!raw_skip_item(&p, end)) return PIME_CORRUPT;
+                if (wkm != 3 && wkm != 2) continue;
+                pime_status st = workspace->set_raw(
+                    item.alias, wkey, wv_start,
+                    static_cast<size_t>(p - wv_start));
+                if (st != PIME_OK) return st;
+            }
+            continue;
+        }
+
+        if (!raw_skip_item(&p, end)) return PIME_CORRUPT;
+        const size_t val_len = static_cast<size_t>(p - val_start);
+
+        if (key == "state") {
+            const uint64_t limit =
+                static_cast<uint64_t>(item.caps.limits.state_kb) * 1024ull;
+            if (val_len > limit) return PIME_FULL;
+            if (val_len == 1 && val_start[0] == 0xA0) {
+                session->state_wire.erase(item.alias);
+                session->state_schema.erase(item.alias);
+            } else {
+                auto& slot = session->state_wire[item.alias];
+                if (slot.size() != val_len ||
+                    std::memcmp(slot.data(), val_start, val_len) != 0) {
+                    slot.assign(val_start, val_start + val_len);
+                }
+                session->state_schema[item.alias] = item.caps.state_schema;
+            }
+        } else if (key == "handled") {
+            if (handled && val_len > 0) {
+                if (val_len == 1 && val_start[0] == 0xF5) {
+                    *handled = true;
+                } else if (!(val_len == 1 &&
+                             (val_start[0] == 0xF4 || val_start[0] == 0xF6 ||
+                              val_start[0] == 0x00))) {
+                    Value hv;
+                    if (codec::decode(val_start, val_len, &hv) == PIME_OK &&
+                        hv.as_bool())
+                        *handled = true;
+                }
+            }
+        } else if (key == "commands") {
+            if (commands && !(val_len == 1 && val_start[0] == 0x80)) {
+                Value cmd_arr;
+                if (codec::decode(val_start, val_len, &cmd_arr) != PIME_OK)
+                    return PIME_CORRUPT;
+                if (cmd_arr.is_array()) {
+                    for (auto& command : cmd_arr.array)
+                        commands->push_back(std::move(command));
+                }
+            }
+        }
+    }
+    if (p != end) return PIME_CORRUPT;
     return PIME_OK;
 }
 
@@ -742,14 +916,18 @@ pime_status Core::deliver_async(const AsyncEvent& event) {
     auto schema = session->state_schema.find(item->alias);
     if (schema != session->state_schema.end() &&
         schema->second != item->caps.state_schema) {
-        session->state.erase(item->alias);
+        session->state_wire.erase(item->alias);
         session->state_schema.erase(item->alias);
     }
 
     Value frame = make_map();
     frame.set("event", event.payload);
-    auto state = session->state.find(item->alias);
-    frame.set("state", state != session->state.end() ? state->second : make_map());
+    Value state_val = make_map();
+    auto state = session->state_wire.find(item->alias);
+    if (state != session->state_wire.end() && !state->second.empty()) {
+        codec::decode(state->second.data(), state->second.size(), &state_val);
+    }
+    frame.set("state", std::move(state_val));
     frame.set("config", generation->config.for_plugin(item->alias));
     frame.set("workspace", make_map());
     frame.set("secure", Value::boolean_v(session->secure));

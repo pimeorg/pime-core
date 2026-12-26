@@ -28,6 +28,9 @@ struct PackageConfig {
 class PackageManager {
 public:
     explicit PackageManager(PackageConfig config);
+    ~PackageManager();
+
+    void flush_hash_cache() const { save_hash_cache(); }
 
     pime_status scan(const std::string& dir, codec::Package* out) const;
     pime_status verify(const codec::Package& package) const;
