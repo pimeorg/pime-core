@@ -1129,8 +1129,13 @@ pime_status Core::invoke(const host::HostCallContext& context,
                 const std::string engine = string_field(
                     request, "engine", model->engine);
                 if (engine.empty()) return reply(PIME_UNSUPPORTED, Value::null());
-                const std::string path =
-                    platform::path_join(context.caps->asset_dir, model->path);
+                std::string path = platform::path_join(
+                    platform::path_join(context.caps->package_dir, "models"),
+                    model->path);
+                if (!platform::path_exists(path)) {
+                    path = platform::path_join(context.caps->asset_dir,
+                                               model->path);
+                }
                 if (!platform::path_exists(path))
                     return reply(PIME_NOT_FOUND, Value::null());
                 Value desc = make_map();

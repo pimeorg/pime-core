@@ -265,6 +265,8 @@ pime_status Core::instantiate(const BuildRequest& request,
     }
     stored.instance = std::move(instance);
 
+    permission_.declare(alias, stored.manifest.capabilities);
+
     std::vector<uint8_t> encoded;
     codec::encode(config, &encoded);
     status = stored.instance->init(encoded);
@@ -274,7 +276,6 @@ pime_status Core::instantiate(const BuildRequest& request,
         return status;
     }
     stored.instance->set_session(0, false, 0);
-    permission_.declare(alias, stored.manifest.capabilities);
     return PIME_OK;
 }
 
