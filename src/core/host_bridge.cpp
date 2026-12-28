@@ -1145,6 +1145,8 @@ pime_status Core::invoke(const host::HostCallContext& context,
                 desc.set("hash", Value::text_v(model->hash));
                 desc.set("input", tensor_list(model->input));
                 desc.set("output", tensor_list(model->output));
+                if (!options_.data_dir.empty())
+                    desc.set("data_dir", Value::text_v(options_.data_dir));
                 if (const Value* options = request.find("options"))
                     desc.set("options", *options);
                 uint64_t session = 0;

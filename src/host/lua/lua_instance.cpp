@@ -225,6 +225,7 @@ public:
     lua_State* state() const { return state_; }
 
     bool protected_call(int args, int results) {
+        instruction_budget_ = instructions_;
         const int status = lua_pcall(state_, args, results, 0);
         if (status != LUA_OK) {
             const char* message = lua_tostring(state_, -1);
