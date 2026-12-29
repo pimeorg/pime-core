@@ -38,6 +38,14 @@ typedef enum {
  * as a pinyin syllable separator). Hosts that never set it keep the default
  * "may be punctuation" behaviour. */
 #define PIME_KEY_LITERAL 1u
+/* Carries the host's currently highlighted candidate index in bits 16..31 so
+ * punctuation precommit commits the highlighted/paged candidate rather than
+ * always falling back to slot 0. */
+#define PIME_KEY_HAS_SELECTED (1u << 1)
+#define PIME_KEY_SELECTED_SHIFT 16u
+#define PIME_KEY_SELECTED_FLAGS(idx) \
+    (PIME_KEY_HAS_SELECTED | (((uint32_t)(idx) & 0xFFFFu) << PIME_KEY_SELECTED_SHIFT))
+#define PIME_KEY_SELECTED_INDEX(flags) (((uint32_t)(flags) >> PIME_KEY_SELECTED_SHIFT) & 0xFFFFu)
 
 /* touch phases */
 #define PIME_TOUCH_DOWN 0u

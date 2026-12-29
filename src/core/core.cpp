@@ -546,6 +546,11 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
             space.set("action", Value::uint_v(PIME_KEY_DOWN));
             space.set("time_ms", Value::uint_v(0));
             space.set("text", Value::text_v(std::string_view(" ", 1)));
+            space.set("precommit", Value::boolean_v(true));
+            if (const Value* sel = event.find("selected_index");
+                sel && sel->is_number()) {
+                space.set("selected_index", Value::uint_v(sel->as_uint()));
+            }
             bool space_handled = false;
             std::vector<Value> space_commands;
             pime_status status =
@@ -1079,6 +1084,10 @@ pime_status Core::key(Session* session, const pime_key_event& event,
         value.set("text", Value::text_v(
                               std::string_view(event.text, event.text_len)));
     if (event.flags & PIME_KEY_LITERAL) value.set("literal", Value::boolean_v(true));
+    if (event.flags & PIME_KEY_HAS_SELECTED) {
+        value.set("selected_index",
+                  Value::uint_v(PIME_KEY_SELECTED_INDEX(event.flags)));
+    }
 
     std::vector<Value> commands;
     return run_event(session, value, handled, &commands);

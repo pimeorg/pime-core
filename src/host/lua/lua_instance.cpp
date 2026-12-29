@@ -666,9 +666,37 @@ private:
         }
     }
 
+    struct PushFrameArgs {
+        LuaInstance* self;
+        const uint8_t* in;
+        uint32_t in_len;
+        bool ok;
+    };
+
+    static int l_protected_push_frame(lua_State* L) {
+        auto* args = static_cast<PushFrameArgs*>(lua_touserdata(L, 1));
+        const uint8_t* p = args->in;
+        const uint8_t* end = args->in ? (args->in + args->in_len) : nullptr;
+        if (!p || !cbor_push_lua(L, &p, end, 0, args->self) || p != end) {
+            args->ok = false;
+            return 0;
+        }
+        args->ok = true;
+        return 1;
+    }
+
     pime_status call_output(const char* name, const uint8_t* in,
                             uint32_t in_len, std::vector<uint8_t>* out) {
         if (!state_) return PIME_CLOSED;
+        if (memory_limit_ > 0 && used_ * 4 >= memory_limit_ * 3) {
+            lua_gc(state_, LUA_GCCOLLECT, 0);
+        }
+        const int base_top = lua_gettop(state_);
+        auto reset_slices = [&]() {
+            ws_slice_start_ = ws_slice_end_ = nullptr;
+            ctx_slice_start_ = ctx_slice_end_ = nullptr;
+            cfg_slice_start_ = cfg_slice_end_ = nullptr;
+        };
         const int cached_ref =
             (std::strcmp(name, "process") == 0) ? ref_process_
             : (std::strcmp(name, "on_event") == 0) ? ref_on_event_
@@ -678,44 +706,48 @@ private:
         } else {
             lua_getglobal(state_, "pime");
             if (!lua_istable(state_, -1)) {
-                lua_pop(state_, 1);
+                lua_settop(state_, base_top);
                 return PIME_CORRUPT;
             }
             lua_getfield(state_, -1, name);
             if (!lua_isfunction(state_, -1)) {
-                lua_pop(state_, 2);
+                lua_settop(state_, base_top);
                 return PIME_UNSUPPORTED;
             }
             lua_remove(state_, -2);
         }
-        ws_slice_start_ = nullptr;
-        ws_slice_end_ = nullptr;
-        ctx_slice_start_ = nullptr;
-        ctx_slice_end_ = nullptr;
-        cfg_slice_start_ = nullptr;
-        cfg_slice_end_ = nullptr;
-        const uint8_t* p = in;
-        const uint8_t* end = in ? (in + in_len) : nullptr;
-        if (!p || !cbor_push_lua(state_, &p, end, 0, this) || p != end) {
-            ws_slice_start_ = ws_slice_end_ = nullptr;
-            ctx_slice_start_ = ctx_slice_end_ = nullptr;
-            cfg_slice_start_ = cfg_slice_end_ = nullptr;
-            lua_pop(state_, 1);
+        reset_slices();
+        PushFrameArgs push_args{this, in, in_len, false};
+        lua_pushcfunction(state_, &LuaInstance::l_protected_push_frame);
+        lua_pushlightuserdata(state_, &push_args);
+        instruction_budget_ = instructions_;
+        const int push_st = lua_pcall(state_, 1, 1, 0);
+        if (push_st != LUA_OK || !push_args.ok) {
+            reset_slices();
+            lua_settop(state_, base_top);
+            if (push_st == LUA_ERRMEM) {
+                lua_gc(state_, LUA_GCCOLLECT, 0);
+                return PIME_NO_MEMORY;
+            }
             return PIME_CORRUPT;
         }
         const bool ok = protected_call(1, 1);
-        ws_slice_start_ = ws_slice_end_ = nullptr;
-        ctx_slice_start_ = ctx_slice_end_ = nullptr;
-        cfg_slice_start_ = cfg_slice_end_ = nullptr;
-        if (!ok) return PIME_CORRUPT;
+        reset_slices();
+        if (!ok) {
+            lua_settop(state_, base_top);
+            if (memory_limit_ > 0 && used_ * 5 >= memory_limit_ * 4) {
+                lua_gc(state_, LUA_GCCOLLECT, 0);
+            }
+            return PIME_CORRUPT;
+        }
         if (!lua_istable(state_, -1)) {
-            lua_pop(state_, 1);
+            lua_settop(state_, base_top);
             return PIME_CORRUPT;
         }
         out->clear();
         out->reserve(128);
         lua_encode_cbor(state_, -1, out, 0);
-        lua_pop(state_, 1);
+        lua_settop(state_, base_top);
         return PIME_OK;
     }
 
