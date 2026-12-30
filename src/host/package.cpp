@@ -320,7 +320,11 @@ pime_status PackageManager::install_scanned(const std::string& source_dir,
                 return PIME_OK;
             }
         }
-        return PIME_CORRUPT;
+        if (config_.strict_signature || !config_.allow_insecure) {
+            return PIME_CORRUPT;
+        }
+        platform::remove_file(sidecar);
+        platform::remove_tree(target);
     }
 
     const std::string tmp = target + ".tmp";

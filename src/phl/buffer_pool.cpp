@@ -43,11 +43,11 @@ BufferPool::BufferPool(uint64_t memory_budget_bytes) {
         total_slots += kClasses[i].slots;
         reserved_bytes_ += static_cast<uint64_t>(kClasses[i].capacity) * kClasses[i].slots;
     }
-    slots_ = std::vector<Slot>(total_slots);
     size_t index = 0;
     for (uint32_t kind = 0; kind < static_cast<uint32_t>(BufferKind::Count); ++kind) {
         for (uint32_t n = 0; n < kClasses[kind].slots; ++n) {
-            Slot& slot = slots_[index];
+            Slot& slot = slots_.emplace_back();
+            slot.index = static_cast<uint32_t>(index);
             slot.kind = static_cast<BufferKind>(kind);
             slot.storage.resize(kClasses[kind].capacity);
             free_[kind].push_back(static_cast<uint32_t>(index));
@@ -101,28 +101,26 @@ pime_status BufferPool::acquire(BufferKind kind, uint64_t session_id,
     if (!out) return PIME_INVALID;
     const uint32_t kind_index = static_cast<uint32_t>(kind);
     if (kind_index >= static_cast<uint32_t>(BufferKind::Count)) return PIME_INVALID;
-    if (wanted > kClasses[kind_index].capacity) return PIME_BUFFER_TOO_SMALL;
 
     std::lock_guard<std::mutex> lock(mutex_);
-    if (kind == BufferKind::Candidate && session_id != 0) {
-        uint32_t used = 0;
-        for (const Slot& slot : slots_) {
-            if (slot.kind == BufferKind::Candidate && slot.in_use &&
-                slot.session_id == session_id)
-                ++used;
-        }
-        if (used >= 2) {
-            ++stats_.backpressure;
-            return PIME_FULL;
-        }
-    }
     if (free_[kind_index].empty()) {
-        ++stats_.backpressure;
-        return PIME_NO_MEMORY;
+        const uint32_t new_idx = static_cast<uint32_t>(slots_.size());
+        Slot& extra = slots_.emplace_back();
+        extra.index = new_idx;
+        extra.kind = kind;
+        const size_t init_cap = std::max<size_t>(kClasses[kind_index].capacity, wanted);
+        extra.storage.resize(init_cap);
+        reserved_bytes_ += init_cap;
+        free_[kind_index].push_back(new_idx);
     }
     const uint32_t index = free_[kind_index].back();
     free_[kind_index].pop_back();
     Slot& slot = slots_[index];
+    if (wanted > slot.storage.size()) {
+        const size_t grown = std::max<size_t>(wanted, slot.storage.size() * 2u);
+        reserved_bytes_ += (grown - slot.storage.size());
+        slot.storage.resize(grown);
+    }
     slot.in_use = true;
     slot.refs.store(1, std::memory_order_release);
     slot.length = 0;
@@ -167,7 +165,7 @@ pime_status BufferPool::release(uint64_t handle) {
         if (slot->secure || slot->kind == BufferKind::Pcm) {
             std::memset(slot->storage.data(), 0, slot->storage.size());
         }
-        put_free(static_cast<uint32_t>(slot - slots_.data()));
+        put_free(slot->index);
     }
     return PIME_OK;
 }

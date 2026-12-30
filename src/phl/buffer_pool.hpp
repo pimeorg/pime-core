@@ -5,9 +5,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <vector>
-
 namespace pime::phl {
 
 enum class BufferKind : uint32_t {
@@ -71,6 +71,7 @@ public:
 
 private:
     struct Slot {
+        uint32_t index = 0;
         BufferKind kind = BufferKind::Pcm;
         std::vector<uint8_t> storage;
         std::atomic<uint32_t> refs{0};
@@ -86,7 +87,7 @@ private:
     void put_free(uint32_t index);
 
     mutable std::mutex mutex_;
-    std::vector<Slot> slots_;
+    std::deque<Slot> slots_;
     std::vector<uint32_t> free_[static_cast<size_t>(BufferKind::Count)];
     uint64_t reserved_bytes_ = 0;
     BufferStats stats_;

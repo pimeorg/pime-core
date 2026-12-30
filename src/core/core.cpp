@@ -565,12 +565,20 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
         std::string partial_text;
         uint64_t partial_consumed = 0;
         bool has_partial = false;
+        std::string inline_text;
+        bool has_inline = false;
         for (const Value& command : *commands) {
-            if (command.is_map() &&
-                string_field(command, "type") == "partial_select") {
+            if (!command.is_map()) continue;
+            const std::string ctype = string_field(command, "type");
+            if (ctype == "partial_select") {
                 partial_text = string_field(command, "text");
                 partial_consumed = uint_field(command, "consumed");
                 has_partial = !partial_text.empty() && partial_consumed > 0;
+                break;
+            }
+            if (ctype == "inline_append") {
+                inline_text = string_field(command, "text");
+                has_inline = !inline_text.empty();
                 break;
             }
         }
@@ -585,6 +593,16 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
             partial.set("consumed", Value::uint_v(partial_consumed));
             return run_event(session, partial, handled, commands, depth + 1);
         }
+        if (has_inline) {
+            session->state_wire = state_snapshot;
+            session->state_schema = schema_snapshot;
+            commands->clear();
+
+            Value app_ev = make_map();
+            app_ev.set("type", text_value("inline_append"));
+            app_ev.set("text", text_value(inline_text));
+            return run_event(session, app_ev, handled, commands, depth + 1);
+        }
     }
 
     if (commands && !commands->empty()) {
@@ -598,9 +616,6 @@ pime_status Core::ingest_output(Session* session, const ChainItem& item,
                                 cap::Workspace* workspace, bool* handled,
                                 std::vector<Value>* commands) {
     if (Value* state = output.find("state")) {
-        const uint64_t limit =
-            static_cast<uint64_t>(item.caps.limits.state_kb) * 1024ull;
-        if (codec::encoded_size(*state) > limit) return PIME_FULL;
         if (state->is_map() && state->map.empty()) {
             session->state_wire.erase(item.alias);
             session->state_schema.erase(item.alias);
@@ -700,9 +715,6 @@ pime_status Core::ingest_output_raw(Session* session, const ChainItem& item,
         const size_t val_len = static_cast<size_t>(p - val_start);
 
         if (key == "state") {
-            const uint64_t limit =
-                static_cast<uint64_t>(item.caps.limits.state_kb) * 1024ull;
-            if (val_len > limit) return PIME_FULL;
             if (val_len == 1 && val_start[0] == 0xA0) {
                 session->state_wire.erase(item.alias);
                 session->state_schema.erase(item.alias);
@@ -790,7 +802,8 @@ pime_status Core::apply_command(Session* session, const codec::Value& command) {
         if (session) session->composition = text;
         return sink_.set_composition(sink_ud_, &composition);
     }
-    if (type == "precommit" || type == "partial_select") {
+    if (type == "precommit" || type == "partial_select" ||
+        type == "inline_append") {
         /* Handled by run_event before commands are applied; a stray one from
          * an async event is simply ignored. */
         return PIME_OK;
@@ -814,7 +827,6 @@ pime_status Core::apply_command(Session* session, const codec::Value& command) {
         std::vector<pime_candidate> items;
         if (const Value* list = command.find("items")) {
             if (list->is_array()) {
-                if (list->array.size() > 10000) return PIME_INVALID;
                 texts.reserve(list->array.size());
                 comments.reserve(list->array.size());
                 labels.reserve(list->array.size());

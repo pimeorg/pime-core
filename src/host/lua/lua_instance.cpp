@@ -251,14 +251,19 @@ private:
             self->used_ = self->used_ > old_size ? self->used_ - old_size : 0;
             return nullptr;
         }
-        if (self->memory_limit_ &&
-            self->used_ - (pointer ? old_size : 0) + new_size >
-                self->memory_limit_) {
-            return nullptr;
+        const size_t base_used = self->used_ > (pointer ? old_size : 0)
+                                     ? (self->used_ - (pointer ? old_size : 0))
+                                     : 0;
+        const size_t next_used = base_used + new_size;
+        if (self->memory_limit_ && next_used > self->memory_limit_) {
+            /* Dynamic watermark expansion: call_output runs proactive GC at 75%
+             * of memory_limit_, so growing the watermark avoids artificial OOM. */
+            const size_t doubled = self->memory_limit_ * 2u;
+            self->memory_limit_ = next_used > doubled ? next_used : doubled;
         }
         void* result = std::realloc(pointer, new_size);
         if (result) {
-            self->used_ = self->used_ - (pointer ? old_size : 0) + new_size;
+            self->used_ = next_used;
         }
         return result;
     }

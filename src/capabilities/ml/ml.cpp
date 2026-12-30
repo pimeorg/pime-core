@@ -112,13 +112,18 @@ pime_status MlHost::run(uint64_t session, const std::vector<uint8_t>& input,
         if (it == sessions_.end()) return PIME_STALE;
         s = it->second;
     }
-    std::vector<uint8_t> buffer(4u * 1024u * 1024u);
+    thread_local std::vector<uint8_t> buffer;
+    if (buffer.size() < 64u * 1024u) buffer.resize(64u * 1024u);
     uint32_t out_len = 0;
     pime_status st = s->module->backend.run(
         s->backend_session, input.data(), static_cast<uint32_t>(input.size()),
         buffer.data(), static_cast<uint32_t>(buffer.size()), &out_len);
-    if (st == PIME_BUFFER_TOO_SMALL) {
-        buffer.resize(out_len);
+    while (st == PIME_BUFFER_TOO_SMALL) {
+        const size_t next_cap = std::max<size_t>(
+            out_len > buffer.size() ? out_len : buffer.size() * 2u,
+            buffer.size() * 2u);
+        buffer.resize(next_cap);
+        out_len = 0;
         st = s->module->backend.run(
             s->backend_session, input.data(), static_cast<uint32_t>(input.size()),
             buffer.data(), static_cast<uint32_t>(buffer.size()), &out_len);
@@ -136,12 +141,6 @@ pime_status MlHost::run_async(uint64_t session, std::vector<uint8_t> input,
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = sessions_.find(session);
         if (it == sessions_.end()) return PIME_STALE;
-        if (queue_.size() >= 32) return PIME_QUEUE_FULL;
-        uint32_t active = 0;
-        for (const auto& j : jobs_) {
-            if (j.second->session->alias == it->second->alias) ++active;
-        }
-        if (active >= 4) return PIME_FULL;
         job->id = next_job_++;
         job->session = it->second;
         job->input = std::move(input);

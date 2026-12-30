@@ -204,6 +204,14 @@ pime_status copy_file(const std::string& from, const std::string& to) {
     const std::wstring wf = to_wide(from);
     const std::wstring wt = to_wide(to);
     if (wf.empty() || wt.empty()) return PIME_IO;
+    auto ends_with = [](const std::wstring& s, const wchar_t* suf) {
+        const size_t n = std::wcslen(suf);
+        return s.size() >= n && _wcsicmp(s.c_str() + (s.size() - n), suf) == 0;
+    };
+    if (ends_with(wf, L".imebin") || ends_with(wf, L".pdict")) {
+        DeleteFileW(wt.c_str());
+        if (CreateHardLinkW(wt.c_str(), wf.c_str(), nullptr)) return PIME_OK;
+    }
     return CopyFileW(wf.c_str(), wt.c_str(), FALSE) ? PIME_OK : PIME_IO;
 }
 

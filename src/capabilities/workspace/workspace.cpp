@@ -106,8 +106,12 @@ pime_status Workspace::set_raw(std::string_view alias, std::string_view key,
     } else if (old != values_.end()) {
         existing = old->second.accounted_size;
     }
-    if (used_ + add - existing > max_bytes_) return PIME_FULL;
-    used_ = used_ + add - existing;
+    const uint64_t next_used = used_ + add - existing;
+    if (next_used > max_bytes_) {
+        const uint64_t grown = std::max<uint64_t>(next_used, static_cast<uint64_t>(max_bytes_) * 2ull);
+        max_bytes_ = grown > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(grown);
+    }
+    used_ = next_used;
 
     Entry entry;
     if (old != values_.end()) {

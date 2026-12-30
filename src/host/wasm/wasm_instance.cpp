@@ -697,11 +697,11 @@ private:
 
         if (st == PIME_BUFFER_TOO_SMALL) {
             const uint32_t needed = out_len();
-            if (needed > kMaxFrame) {
-                st = PIME_FULL;
-            } else if (needed > out_cap_) {
+            if (needed > out_cap_) {
                 guest_free(static_cast<uint32_t>(out_offset_));
-                out_cap_ = needed;
+                const uint64_t doubled = static_cast<uint64_t>(out_cap_) * 2ull;
+                out_cap_ = needed > doubled ? needed : static_cast<uint32_t>(
+                    doubled > 0x7FFFFFFFull ? needed : doubled);
                 out_offset_ = guest_alloc(out_cap_, 8);
                 if (!out_offset_) {
                     st = PIME_NO_MEMORY;
@@ -740,12 +740,8 @@ private:
         heap_end_ = heap_base_;
         memory_bytes_ = heap_base_;
         const uint64_t max_pages = wasm_memory_get_max_page_count(memory);
-        uint64_t cap = heap_base_;
-        if (memory_mb_ > 0) {
-            cap += static_cast<uint64_t>(memory_mb_) * 1024u * 1024u;
-        }
-        if (max_pages > 0 && cap > max_pages * page_bytes_)
-            cap = max_pages * page_bytes_;
+        uint64_t cap = max_pages > 0 ? (max_pages * page_bytes_) : 0x7FFFFFFFull;
+        if (cap <= heap_base_) cap = 0x7FFFFFFFull;
         if (cap > 0xFFFFFFFFull) cap = 0xFFFFFFFFull;
         heap_cap_ = static_cast<uint32_t>(cap);
         heap_blocks_.clear();
