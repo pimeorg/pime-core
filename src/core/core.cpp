@@ -567,6 +567,10 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
         bool has_partial = false;
         std::string inline_text;
         bool has_inline = false;
+        std::string replace_text;
+        uint64_t replace_cursor = 0;
+        bool has_replace_cursor = false;
+        bool has_replace = false;
         for (const Value& command : *commands) {
             if (!command.is_map()) continue;
             const std::string ctype = string_field(command, "type");
@@ -579,6 +583,16 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
             if (ctype == "inline_append") {
                 inline_text = string_field(command, "text");
                 has_inline = !inline_text.empty();
+                break;
+            }
+            if (ctype == "replace_raw") {
+                replace_text = string_field(command, "text");
+                if (const Value* cv = command.find("cursor");
+                    cv && cv->is_number()) {
+                    replace_cursor = cv->as_uint();
+                    has_replace_cursor = true;
+                }
+                has_replace = !replace_text.empty();
                 break;
             }
         }
@@ -602,6 +616,19 @@ pime_status Core::run_event(Session* session, const codec::Value& event,
             app_ev.set("type", text_value("inline_append"));
             app_ev.set("text", text_value(inline_text));
             return run_event(session, app_ev, handled, commands, depth + 1);
+        }
+        if (has_replace) {
+            session->state_wire = state_snapshot;
+            session->state_schema = schema_snapshot;
+            commands->clear();
+
+            Value rep_ev = make_map();
+            rep_ev.set("type", text_value("replace_raw"));
+            rep_ev.set("text", text_value(replace_text));
+            if (has_replace_cursor) {
+                rep_ev.set("cursor", Value::uint_v(replace_cursor));
+            }
+            return run_event(session, rep_ev, handled, commands, depth + 1);
         }
     }
 
@@ -803,7 +830,7 @@ pime_status Core::apply_command(Session* session, const codec::Value& command) {
         return sink_.set_composition(sink_ud_, &composition);
     }
     if (type == "precommit" || type == "partial_select" ||
-        type == "inline_append") {
+        type == "inline_append" || type == "replace_raw") {
         /* Handled by run_event before commands are applied; a stray one from
          * an async event is simply ignored. */
         return PIME_OK;
